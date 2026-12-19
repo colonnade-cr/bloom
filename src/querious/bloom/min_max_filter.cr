@@ -38,6 +38,16 @@ module Querious
         @count += 1_i64
       end
 
+      # Bulk range update used by fused single-pass build operators.
+      @[AlwaysInline]
+      def update_range_i64(lo : Int64, hi : Int64, count : Int64) : Nil
+        return if count <= 0_i64
+        @kind = Kind::Int64 if @kind.unset?
+        @min_i64 = lo if lo < @min_i64
+        @max_i64 = hi if hi > @max_i64
+        @count += count
+      end
+
       @[AlwaysInline]
       def update(v : Int32) : Nil
         update(v.to_i64)

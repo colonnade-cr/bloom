@@ -15,7 +15,8 @@ module Querious
       getter key_count : Int32
 
       @mutex = Mutex.new
-      @done_channel = Channel(Nil).new(1)
+      @done_channel : Channel(Nil)? = nil
+      @ready_flag = Atomic(Bool).new(false)
       @active_context_id : UInt64? = nil
       @expected_build_partitions : Int32 = 1
       @completed_build_partitions : Int32 = 0
@@ -65,23 +66,38 @@ module Querious
       end
 
       def ready? : Bool
+        return true if @ready_flag.get(:acquire)
         @mutex.synchronize { @ready }
       end
 
       def bypassed? : Bool
+        return @bypassed if @ready_flag.get(:acquire)
         @mutex.synchronize { @bypassed }
       end
 
       def empty_build? : Bool
+        return @empty_build if @ready_flag.get(:acquire)
         @mutex.synchronize { @empty_build }
       end
 
       def bloom_filter : SplitBlockBloomFilter?
+        return @bloom_filter if @ready_flag.get(:acquire)
         @mutex.synchronize { @bloom_filter }
       end
 
       def min_max_filter : MinMaxFilter?
+        return @min_max_filter if @ready_flag.get(:acquire)
         @mutex.synchronize { @min_max_filter }
+      end
+
+      # Lock-free snapshot of immutable filter state after `wait_ready` succeeds.
+      @[AlwaysInline]
+      def ready_snapshot : {Bool, Bool, SplitBlockBloomFilter?, MinMaxFilter?}
+        if @ready_flag.get(:acquire)
+          {@bypassed, @empty_build, @bloom_filter, @min_max_filter}
+        else
+          @mutex.synchronize { {@bypassed, @empty_build, @bloom_filter, @min_max_filter} }
+        end
       end
 
       # Initializes or resets per-execution state when a build partition starts.
@@ -92,11 +108,12 @@ module Querious
             @expected_build_partitions = Math.max(1, expected_partitions)
             @completed_build_partitions = 0
             @ready = false
+            @ready_flag.set(false, :release)
             @bypassed = false
             @empty_build = false
             @bloom_filter = nil
             @min_max_filter = nil
-            @done_channel = Channel(Nil).new(1)
+            @done_channel = nil
             @build_rows.set(0_i64)
             @non_null_build_rows.set(0_i64)
             @rows_in.set(0_i64)
@@ -147,7 +164,8 @@ module Querious
           if @completed_build_partitions >= @expected_build_partitions
             @empty_build = !@bypassed && total_non_null == 0_i64
             @ready = true
-            @done_channel.close
+            @ready_flag.set(true, :release)
+            @done_channel.try(&.close)
           end
         end
       end
@@ -162,16 +180,20 @@ module Querious
           @min_max_filter = nil
           @empty_build = false
           @ready = true
-          @done_channel.close
+          @ready_flag.set(true, :release)
+          @done_channel.try(&.close)
         end
       end
 
       # Waits (non-blockingly via channel latch) until the build side finishes
       # constructing the dynamic filter, respecting cooperative cancellation.
+      # Atomic acquire fast path avoids all mutex and channel overhead once ready.
       def wait_ready(cancellation : CancellationToken) : Nil
+        return if @ready_flag.get(:acquire)
+
         ch = @mutex.synchronize do
           return if @ready
-          @done_channel
+          @done_channel ||= Channel(Nil).new(1)
         end
 
         loop do
@@ -181,7 +203,7 @@ module Querious
             break
           when timeout(10.milliseconds)
             cancellation.check!
-            return if ready?
+            return if @ready_flag.get(:acquire)
           end
         end
         cancellation.check!
@@ -267,6 +289,7 @@ module Querious
       private class BuildStream < RecordBatchStream
         @inner : RecordBatchStream
         @key_indices : Array(Int32)
+        @single_key_idx : Int32
         @state : DynamicFilterState
         @bf : SplitBlockBloomFilter?
         @mm : MinMaxFilter?
@@ -281,8 +304,9 @@ module Querious
           @state : DynamicFilterState,
           est_ndv : Int64,
         )
+          @single_key_idx = @key_indices.size == 1 ? @key_indices[0] : -1
           @bf = SplitBlockBloomFilter.for_expected_ndv(est_ndv, @state.fpp)
-          @mm = @key_indices.size == 1 ? MinMaxFilter.new : nil
+          @mm = @single_key_idx >= 0 ? MinMaxFilter.new : nil
         end
 
         def schema : Columnar::Schema
@@ -300,16 +324,19 @@ module Querious
                 @bypassed = true
                 @bf = nil
                 @mm = nil
-              else
-                if bf = @bf
-                  if @key_indices.size == 1
-                    col = msg[@key_indices[0]]
+              elsif bf = @bf
+                if @single_key_idx >= 0
+                  col = msg[@single_key_idx]
+                  if col.is_a?(Columnar::Int64Array) && col.null_count == 0 && msg.selection.nil?
+                    ingest_i64_fast(col, bf, @mm)
+                    @non_null_rows += rc
+                  else
                     @non_null_rows += bf.insert_column(col, msg.selection)
                     @mm.try(&.update_column(col, msg.selection))
-                  else
-                    cols = @key_indices.map { |idx| msg[idx] }
-                    @non_null_rows += bf.insert_columns(cols, msg.selection)
                   end
+                else
+                  cols = @key_indices.map { |idx| msg[idx] }
+                  @non_null_rows += bf.insert_columns(cols, msg.selection)
                 end
               end
             end
@@ -322,6 +349,28 @@ module Querious
         rescue ex
           abort_once!
           raise ex
+        end
+
+        # Fused single-pass zero-allocation Int64 build updating SBBF + MinMax together.
+        private def ingest_i64_fast(
+          col : Columnar::Int64Array,
+          bf : SplitBlockBloomFilter,
+          mm : MinMaxFilter?,
+        ) : Nil
+          len = col.length
+          return if len == 0
+          ptr = col.values_ptr
+          lo = ptr[0]
+          hi = lo
+          r = 0
+          while r < len
+            v = ptr[r]
+            lo = v if v < lo
+            hi = v if v > hi
+            bf.insert_hash(Hasher.xxh64_u64(v.to_u64!))
+            r += 1
+          end
+          mm.try(&.update_range_i64(lo, hi, len.to_i64))
         end
 
         def close : Nil
@@ -401,8 +450,11 @@ module Querious
       end
 
       private class ProbeStream < RecordBatchStream
+        STACK_CAP = 4096
+
         @inner : RecordBatchStream
         @key_indices : Array(Int32)
+        @single_key_idx : Int32
         @state : DynamicFilterState
         @context : TaskContext
         @waited : Bool = false
@@ -418,6 +470,7 @@ module Querious
           @state : DynamicFilterState,
           @context : TaskContext,
         )
+          @single_key_idx = @key_indices.size == 1 ? @key_indices[0] : -1
         end
 
         def schema : Columnar::Schema
@@ -431,10 +484,7 @@ module Querious
           unless @waited
             @state.wait_ready(@context.cancellation)
             @waited = true
-            @bypassed = @state.bypassed?
-            @empty_build = @state.empty_build?
-            @bf = @state.bloom_filter
-            @mm = @state.min_max_filter
+            @bypassed, @empty_build, @bf, @mm = @state.ready_snapshot
           end
 
           loop do
@@ -465,28 +515,29 @@ module Querious
                 return msg
               end
 
-              sel = probe_batch_selection(msg, bf, @mm, @context.memory_pool)
-              if sel.empty?
-                sel.release
+              matched, sel = probe_batch_selection(msg, bf, @mm, @context.memory_pool)
+              if matched == 0
+                sel.try(&.release)
                 msg.release
                 @state.record_probe_batch(in_rows, 0_i64, pruned_batch: true)
                 next
-              elsif sel.length.to_i64 == in_rows
-                sel.release
+              elsif matched.to_i64 == in_rows
+                sel.try(&.release)
                 @state.record_probe_batch(in_rows, in_rows, pruned_batch: false)
                 return msg
               else
-                out_rows = sel.length.to_i64
+                sel_vec = sel.not_nil!
+                out_rows = matched.to_i64
                 out_batch = begin
                   Columnar::RecordBatch.new(
                     msg.schema,
                     msg.columns.map(&.retain),
                     msg.physical_row_count,
-                    sel,
+                    sel_vec,
                     msg.ops.try(&.retain),
                   )
                 rescue ex
-                  sel.release
+                  sel_vec.release
                   msg.release
                   raise ex
                 end
@@ -510,17 +561,83 @@ module Querious
           bf : SplitBlockBloomFilter,
           mm : MinMaxFilter?,
           pool : Columnar::MemoryPool,
-        ) : Columnar::SelectionVector
-          if @key_indices.size == 1
-            col = batch[@key_indices[0]]
+        ) : {Int32, Columnar::SelectionVector?}
+          if @single_key_idx >= 0
+            col = batch[@single_key_idx]
             if mm && !mm.empty?
               return probe_single_with_minmax(col, batch.selection, bf, mm, pool)
             else
-              return bf.filter_column(col, batch.selection, pool)
+              sel = bf.filter_column(col, batch.selection, pool)
+              return {sel.length, sel}
             end
           else
             cols = @key_indices.map { |idx| batch[idx] }
-            bf.filter_columns(cols, batch.selection, pool)
+            sel = bf.filter_columns(cols, batch.selection, pool)
+            {sel.length, sel}
+          end
+        end
+
+        # Ultra-fast specialized Int64 single-key probe (no nulls, no incoming selection):
+        # stages up to STACK_CAP matching row indices on the stack to avoid large upfront
+        # MemoryPool allocations (zero allocations when 0% or 100% match, exact-sized
+        # SelectionVector when <= 4096 rows match).
+        private def probe_i64_dense_fast(
+          col : Columnar::Int64Array,
+          bf : SplitBlockBloomFilter,
+          mm : MinMaxFilter,
+          pool : Columnar::MemoryPool,
+        ) : {Int32, Columnar::SelectionVector?}
+          len = col.length
+          ptr = col.values_ptr
+          lo = mm.min_i64
+          hi = mm.max_i64
+          range = (hi &- lo).to_u64!
+
+          stack_buf = uninitialized StaticArray(UInt32, STACK_CAP)
+          out_ptr = stack_buf.to_unsafe
+          stack_limit = STACK_CAP - 1
+          count = 0
+          r = 0
+
+          # Phase 1: branchless conditional-increment into stack buffer (covers all
+          # selective batches with <= 4095 matches with zero heap allocation or capacity checks).
+          while r < len && count < stack_limit
+            v = ptr[r]
+            if (v &- lo).to_u64! <= range
+              out_ptr[count] = r.to_u32
+              count += bf.might_contain_hash?(Hasher.xxh64_u64(v.to_u64!)) ? 1 : 0
+            end
+            r += 1
+          end
+
+          heap_buf : Columnar::AlignedBuffer? = nil
+          if r < len
+            # Phase 2: spill once to exact worst-case pool buffer (+1 slot for branchless store)
+            new_buf = Columnar::AlignedBuffer.allocate((len + 1) * sizeof(UInt32), pool: pool, zero: false)
+            heap_ptr = new_buf.as_ptr(UInt32)
+            Intrinsics.memcpy(heap_ptr.as(Void*), out_ptr.as(Void*), (count * sizeof(UInt32)).to_u64, false)
+            heap_buf = new_buf
+            while r < len
+              v = ptr[r]
+              if (v &- lo).to_u64! <= range
+                heap_ptr[count] = r.to_u32
+                count += bf.might_contain_hash?(Hasher.xxh64_u64(v.to_u64!)) ? 1 : 0
+              end
+              r += 1
+            end
+          end
+
+          if count == 0
+            return {0, nil}
+          elsif count == len
+            heap_buf.try(&.release)
+            return {len, nil}
+          elsif hb = heap_buf
+            return {count, Columnar::SelectionVector.new(hb, count)}
+          else
+            exact_buf = Columnar::AlignedBuffer.allocate(count * sizeof(UInt32), pool: pool, zero: false)
+            Intrinsics.memcpy(exact_buf.as_ptr(UInt32).as(Void*), stack_buf.to_unsafe.as(Void*), (count * sizeof(UInt32)).to_u64, false)
+            return {count, Columnar::SelectionVector.new(exact_buf, count)}
           end
         end
 
@@ -532,23 +649,29 @@ module Querious
           bf : SplitBlockBloomFilter,
           mm : MinMaxFilter,
           pool : Columnar::MemoryPool,
-        ) : Columnar::SelectionVector
+        ) : {Int32, Columnar::SelectionVector?}
+          has_nulls = col.null_count > 0
+
+          if col.is_a?(Columnar::Int64Array) && !has_nulls && selection.nil?
+            return probe_i64_dense_fast(col, bf, mm, pool)
+          end
+
           n = selection ? selection.length : col.length
           buf = Columnar::AlignedBuffer.allocate(n * sizeof(UInt32), pool: pool, zero: false)
           out_ptr = buf.as_ptr(UInt32)
           count = 0
-          has_nulls = col.null_count > 0
 
           case col
           when Columnar::Int64Array
             lo = mm.min_i64
             hi = mm.max_i64
+            range = (hi &- lo).to_u64!
             ptr = col.values_ptr
             each_row(col.length, selection) do |r|
               next if has_nulls && col.null?(r)
               v = ptr[r]
-              next if v < lo || v > hi
-              if bf.might_contain_hash?(Hasher.hash_i64(v))
+              next unless (v &- lo).to_u64! <= range
+              if bf.might_contain_hash?(Hasher.xxh64_u64(v.to_u64!))
                 out_ptr[count] = r.to_u32
                 count += 1
               end
@@ -559,9 +682,10 @@ module Querious
             ptr = col.values_ptr
             each_row(col.length, selection) do |r|
               next if has_nulls && col.null?(r)
-              v = ptr[r].to_i64
+              raw_v = ptr[r]
+              v = raw_v.to_i64
               next if v < lo || v > hi
-              if bf.might_contain_hash?(Hasher.hash_i64(v))
+              if bf.might_contain_hash?(Hasher.hash_i32(raw_v))
                 out_ptr[count] = r.to_u32
                 count += 1
               end
@@ -584,17 +708,26 @@ module Querious
               next if has_nulls && col.null?(r)
               raw = col.raw_bytes(r)
               next unless mm.might_contain_bytes?(raw)
-              if bf.might_contain_hash?(Hasher.hash_bytes(raw.to_unsafe, raw.size))
+              if bf.might_contain_hash?(Hasher.xxh64_bytes(raw.to_unsafe, raw.size))
                 out_ptr[count] = r.to_u32
                 count += 1
               end
             end
           else
             buf.release
-            return bf.filter_column(col, selection, pool)
+            sel = bf.filter_column(col, selection, pool)
+            return {sel.length, sel}
           end
 
-          Columnar::SelectionVector.new(buf, count)
+          if count == 0
+            buf.release
+            {0, nil}
+          elsif count == n
+            buf.release
+            {n, nil}
+          else
+            {count, Columnar::SelectionVector.new(buf, count)}
+          end
         end
 
         @[AlwaysInline]

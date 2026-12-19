@@ -2,173 +2,257 @@ require "querious-columnar"
 
 module Querious
   module Bloom
-    # Fast 64-bit Wyhash/XXH3-style zero-allocation mixer for SBBF hashing.
+    # Official Apache Parquet SBBF XXH64 (seed = 0) zero-allocation hasher.
+    #
+    # Matches `parquet::bloom_filter::Sbbf` (`twox_hash::XxHash64::oneshot(0, bytes)`):
+    # - `Int64` / `UInt64` -> 8 little-endian bytes (`xxh64_u64`)
+    # - `Int32` / `UInt32` -> 4 little-endian bytes (`xxh64_u32`)
+    # - `Float64` -> `unsafe_as(UInt64)` 8 little-endian bytes (`xxh64_u64`)
+    # - `Float32` -> `unsafe_as(UInt32)` 4 little-endian bytes (`xxh64_u32`)
+    # - `String` / `Bytes` -> raw UTF-8 / byte slice (`xxh64_bytes`)
     module Hasher
       extend self
 
-      SECRET0 = 0xa0761d6478bd642f_u64
-      SECRET1 = 0xe7037ed1a0b428db_u64
-      SECRET2 = 0x8ebc6af09c88c6e3_u64
-      SECRET3 = 0x589965cc75374cc3_u64
+      PRIME64_1 = 0x9E3779B185EBCA87_u64
+      PRIME64_2 = 0xC2B2AE3D27D4EB4F_u64
+      PRIME64_3 = 0x165667B19E3779F9_u64
+      PRIME64_4 = 0x85EBCA77C2B2AE63_u64
+      PRIME64_5 = 0x27D4EB2F165667C5_u64
 
       @[AlwaysInline]
-      def wymix(a : UInt64, b : UInt64) : UInt64
-        r = a.to_u128 &* b.to_u128
-        (r.to_u64!) ^ ((r >> 64).to_u64!)
+      private def rotl64(x : UInt64, r : Int32) : UInt64
+        x.unsafe_shl(r) | x.unsafe_shr(64 &- r)
+      end
+
+      @[AlwaysInline]
+      private def xxh64_round(acc : UInt64, input : UInt64) : UInt64
+        acc &+= input &* PRIME64_2
+        acc = rotl64(acc, 31)
+        acc &* PRIME64_1
+      end
+
+      @[AlwaysInline]
+      private def xxh64_merge_round(acc : UInt64, val : UInt64) : UInt64
+        v = xxh64_round(0_u64, val)
+        acc ^= v
+        acc &* PRIME64_1 &+ PRIME64_4
+      end
+
+      @[AlwaysInline]
+      private def xxh64_avalanche(h : UInt64) : UInt64
+        h ^= h.unsafe_shr(33)
+        h &*= PRIME64_2
+        h ^= h.unsafe_shr(29)
+        h &*= PRIME64_3
+        h ^ h.unsafe_shr(32)
+      end
+
+      # Spec-exact zero-branch XXH64 (seed = 0) for 8 little-endian bytes.
+      @[AlwaysInline]
+      def xxh64_u64(v : UInt64) : UInt64
+        h = (PRIME64_5 &+ 8_u64) ^ (rotl64(v &* PRIME64_2, 31) &* PRIME64_1)
+        h = rotl64(h, 27) &* PRIME64_1 &+ PRIME64_4
+        xxh64_avalanche(h)
+      end
+
+      # Spec-exact zero-branch XXH64 (seed = 0) for 4 little-endian bytes.
+      @[AlwaysInline]
+      def xxh64_u32(v : UInt32) : UInt64
+        h = (PRIME64_5 &+ 4_u64) ^ (v.to_u64 &* PRIME64_1)
+        h = rotl64(h, 23) &* PRIME64_2 &+ PRIME64_3
+        xxh64_avalanche(h)
       end
 
       @[AlwaysInline]
       def hash_u64(v : UInt64) : UInt64
-        h = v ^ SECRET0
-        h = wymix(h, SECRET1)
-        wymix(h ^ 8_u64, SECRET2)
+        xxh64_u64(v)
       end
 
       @[AlwaysInline]
       def hash_i64(v : Int64) : UInt64
-        hash_u64(v.to_u64!)
+        xxh64_u64(v.to_u64!)
+      end
+
+      @[AlwaysInline]
+      def hash_u32(v : UInt32) : UInt64
+        xxh64_u32(v)
       end
 
       @[AlwaysInline]
       def hash_i32(v : Int32) : UInt64
-        hash_u64(v.to_i64.to_u64!)
+        xxh64_u32(v.to_u32!)
       end
 
       @[AlwaysInline]
       def hash_f64(v : Float64) : UInt64
-        # Normalize -0.0 to +0.0 so -0.0 == 0.0 hashes identically
-        norm = v == 0.0 ? 0.0 : v
-        hash_u64(norm.unsafe_as(UInt64))
+        xxh64_u64(v.unsafe_as(UInt64))
       end
 
       @[AlwaysInline]
       def hash_f32(v : Float32) : UInt64
-        hash_f64(v.to_f64)
+        xxh64_u32(v.unsafe_as(UInt32))
       end
 
       @[AlwaysInline]
       def combine(h1 : UInt64, h2 : UInt64) : UInt64
-        wymix(h1 ^ SECRET1, h2 ^ SECRET2)
+        h = h1 ^ (rotl64(h2 &* PRIME64_2, 31) &* PRIME64_1)
+        h = rotl64(h, 27) &* PRIME64_1 &+ PRIME64_4
+        xxh64_avalanche(h)
       end
 
       @[AlwaysInline]
-      private def read_u32(ptr : Pointer(UInt8)) : UInt64
-        val = 0_u32
-        Intrinsics.memcpy(pointerof(val).as(Void*), ptr.as(Void*), 4_u64, false)
-        val.to_u64
+      private def read_u32_le(ptr : Pointer(UInt8)) : UInt32
+        {% if flag?(:big_endian) %}
+          ptr[0].to_u32 | (ptr[1].to_u32 << 8) | (ptr[2].to_u32 << 16) | (ptr[3].to_u32 << 24)
+        {% else %}
+          val = 0_u32
+          Intrinsics.memcpy(pointerof(val).as(Void*), ptr.as(Void*), 4_u64, false)
+          val
+        {% end %}
       end
 
       @[AlwaysInline]
-      private def read_u64(ptr : Pointer(UInt8)) : UInt64
-        val = 0_u64
-        Intrinsics.memcpy(pointerof(val).as(Void*), ptr.as(Void*), 8_u64, false)
-        val
+      private def read_u64_le(ptr : Pointer(UInt8)) : UInt64
+        {% if flag?(:big_endian) %}
+          read_u32_le(ptr).to_u64 | (read_u32_le(ptr + 4).to_u64 << 32)
+        {% else %}
+          val = 0_u64
+          Intrinsics.memcpy(pointerof(val).as(Void*), ptr.as(Void*), 8_u64, false)
+          val
+        {% end %}
       end
 
-      # Zero-allocation 64-bit Wyhash over raw byte pointers.
-      def hash_bytes(ptr : Pointer(UInt8), len : Int32) : UInt64
-        seed = SECRET0 ^ wymix(SECRET0, SECRET1)
-        a = 0_u64
-        b = 0_u64
+      # Spec-exact Apache Parquet XXH64 (seed = 0) over raw byte pointers.
+      def xxh64_bytes(ptr : Pointer(UInt8), len : Int32) : UInt64
+        p = ptr
+        end_ptr = ptr + len
 
-        if len <= 16
-          if len >= 4
-            a = (read_u32(ptr) << 32) | read_u32(ptr + ((len >> 3) << 2))
-            b = (read_u32(ptr + len - 4) << 32) | read_u32(ptr + len - 4 - ((len >> 3) << 2))
-          elsif len > 0
-            a = (ptr[0].to_u64 << 16) | (ptr[len >> 1].to_u64 << 8) | ptr[len - 1].to_u64
-            b = 0_u64
-          else
-            a = 0_u64
-            b = 0_u64
+        if len >= 32
+          limit = end_ptr - 32
+          v1 = PRIME64_1 &+ PRIME64_2
+          v2 = PRIME64_2
+          v3 = 0_u64
+          v4 = 0_u64 &- PRIME64_1
+
+          while p <= limit
+            v1 = xxh64_round(v1, read_u64_le(p))
+            v2 = xxh64_round(v2, read_u64_le(p + 8))
+            v3 = xxh64_round(v3, read_u64_le(p + 16))
+            v4 = xxh64_round(v4, read_u64_le(p + 24))
+            p += 32
           end
+
+          h64 = rotl64(v1, 1) &+ rotl64(v2, 7) &+ rotl64(v3, 12) &+ rotl64(v4, 18)
+          h64 = xxh64_merge_round(h64, v1)
+          h64 = xxh64_merge_round(h64, v2)
+          h64 = xxh64_merge_round(h64, v3)
+          h64 = xxh64_merge_round(h64, v4)
         else
-          i = len
-          p = ptr
-          if i > 48
-            see1 = seed
-            see2 = seed
-            while i > 48
-              seed = wymix(read_u64(p) ^ SECRET1, read_u64(p + 8) ^ seed)
-              see1 = wymix(read_u64(p + 16) ^ SECRET2, read_u64(p + 24) ^ see1)
-              see2 = wymix(read_u64(p + 32) ^ SECRET3, read_u64(p + 40) ^ see2)
-              p += 48
-              i -= 48
-            end
-            seed ^= see1 ^ see2
-          end
-          while i > 16
-            seed = wymix(read_u64(p) ^ SECRET1, read_u64(p + 8) ^ seed)
-            i -= 16
-            p += 16
-          end
-          a = read_u64(p + i - 16)
-          b = read_u64(p + i - 8)
+          h64 = PRIME64_5
         end
 
-        wymix(SECRET1 ^ len.to_u64, wymix(a ^ SECRET1, b ^ seed))
+        h64 &+= len.to_u64
+
+        while p + 8 <= end_ptr
+          k1 = xxh64_round(0_u64, read_u64_le(p))
+          h64 ^= k1
+          h64 = rotl64(h64, 27) &* PRIME64_1 &+ PRIME64_4
+          p += 8
+        end
+
+        if p + 4 <= end_ptr
+          h64 ^= read_u32_le(p).to_u64 &* PRIME64_1
+          h64 = rotl64(h64, 23) &* PRIME64_2 &+ PRIME64_3
+          p += 4
+        end
+
+        while p < end_ptr
+          h64 ^= p.value.to_u64 &* PRIME64_5
+          h64 = rotl64(h64, 11) &* PRIME64_1
+          p += 1
+        end
+
+        xxh64_avalanche(h64)
+      end
+
+      @[AlwaysInline]
+      def hash_bytes(ptr : Pointer(UInt8), len : Int32) : UInt64
+        xxh64_bytes(ptr, len)
       end
 
       @[AlwaysInline]
       def hash_string(s : String) : UInt64
-        hash_bytes(s.to_unsafe, s.bytesize)
+        xxh64_bytes(s.to_unsafe, s.bytesize)
       end
 
       @[AlwaysInline]
       def hash_slice(b : Bytes) : UInt64
-        hash_bytes(b.to_unsafe, b.size)
+        xxh64_bytes(b.to_unsafe, b.size)
       end
 
+      @[AlwaysInline]
       def hash_value(v : Int64) : UInt64
         hash_i64(v)
       end
 
+      @[AlwaysInline]
       def hash_value(v : Int32) : UInt64
         hash_i32(v)
       end
 
+      @[AlwaysInline]
       def hash_value(v : Int16) : UInt64
-        hash_i64(v.to_i64)
+        hash_i32(v.to_i32)
       end
 
+      @[AlwaysInline]
       def hash_value(v : Int8) : UInt64
-        hash_i64(v.to_i64)
+        hash_i32(v.to_i32)
       end
 
+      @[AlwaysInline]
       def hash_value(v : UInt64) : UInt64
         hash_u64(v)
       end
 
+      @[AlwaysInline]
       def hash_value(v : UInt32) : UInt64
-        hash_u64(v.to_u64)
+        hash_u32(v)
       end
 
+      @[AlwaysInline]
       def hash_value(v : UInt16) : UInt64
-        hash_u64(v.to_u64)
+        hash_u32(v.to_u32)
       end
 
+      @[AlwaysInline]
       def hash_value(v : UInt8) : UInt64
-        hash_u64(v.to_u64)
+        hash_u32(v.to_u32)
       end
 
+      @[AlwaysInline]
       def hash_value(v : Float64) : UInt64
         hash_f64(v)
       end
 
+      @[AlwaysInline]
       def hash_value(v : Float32) : UInt64
         hash_f32(v)
       end
 
+      @[AlwaysInline]
       def hash_value(v : String) : UInt64
         hash_string(v)
       end
 
+      @[AlwaysInline]
       def hash_value(v : Bytes) : UInt64
         hash_slice(v)
       end
 
+      @[AlwaysInline]
       def hash_value(v : Bool) : UInt64
-        hash_u64(v ? 1_u64 : 0_u64)
+        hash_u32(v ? 1_u32 : 0_u32)
       end
 
       def hash_scalar(sv : ScalarValue) : UInt64?
@@ -177,17 +261,17 @@ module Querious
         case v
         when Int64   then hash_i64(v)
         when Int32   then hash_i32(v)
-        when Int16   then hash_i64(v.to_i64)
-        when Int8    then hash_i64(v.to_i64)
+        when Int16   then hash_i32(v.to_i32)
+        when Int8    then hash_i32(v.to_i32)
         when UInt64  then hash_u64(v)
-        when UInt32  then hash_u64(v.to_u64)
-        when UInt16  then hash_u64(v.to_u64)
-        when UInt8   then hash_u64(v.to_u64)
+        when UInt32  then hash_u32(v)
+        when UInt16  then hash_u32(v.to_u32)
+        when UInt8   then hash_u32(v.to_u32)
         when Float64 then hash_f64(v)
         when Float32 then hash_f32(v)
         when String  then hash_string(v)
         when Bytes   then hash_slice(v)
-        when Bool    then hash_u64(v ? 1_u64 : 0_u64)
+        when Bool    then hash_u32(v ? 1_u32 : 0_u32)
         else              nil
         end
       end
@@ -199,21 +283,21 @@ module Querious
         case col
         when Columnar::Int64Array   then hash_i64(col.raw_value(r))
         when Columnar::Int32Array   then hash_i32(col.raw_value(r))
-        when Columnar::Int16Array   then hash_i64(col.raw_value(r).to_i64)
-        when Columnar::Int8Array    then hash_i64(col.raw_value(r).to_i64)
+        when Columnar::Int16Array   then hash_i32(col.raw_value(r).to_i32)
+        when Columnar::Int8Array    then hash_i32(col.raw_value(r).to_i32)
         when Columnar::UInt64Array  then hash_u64(col.raw_value(r))
-        when Columnar::UInt32Array  then hash_u64(col.raw_value(r).to_u64)
-        when Columnar::UInt16Array  then hash_u64(col.raw_value(r).to_u64)
-        when Columnar::UInt8Array   then hash_u64(col.raw_value(r).to_u64)
+        when Columnar::UInt32Array  then hash_u32(col.raw_value(r))
+        when Columnar::UInt16Array  then hash_u32(col.raw_value(r).to_u32)
+        when Columnar::UInt8Array   then hash_u32(col.raw_value(r).to_u32)
         when Columnar::Float64Array then hash_f64(col.raw_value(r))
         when Columnar::Float32Array then hash_f32(col.raw_value(r))
         when Columnar::Utf8ViewArray
           raw = col.raw_bytes(r)
-          hash_bytes(raw.to_unsafe, raw.size)
+          xxh64_bytes(raw.to_unsafe, raw.size)
         when Columnar::BinaryViewArray
           raw = col.raw_bytes(r)
-          hash_bytes(raw.to_unsafe, raw.size)
-        when Columnar::BooleanArray    then hash_u64(col.raw_value(r) ? 1_u64 : 0_u64)
+          xxh64_bytes(raw.to_unsafe, raw.size)
+        when Columnar::BooleanArray    then hash_u32(col.raw_value(r) ? 1_u32 : 0_u32)
         when Columnar::ConstantArray   then hash_column_row(col.value, 0)
         when Columnar::DictionaryArray then hash_column_row(col.values, col.keys.raw_value(r).to_i32)
         else                                nil
@@ -260,6 +344,7 @@ module Querious
       getter num_blocks : Int32
       getter num_bytes : Int32
 
+      @num_blocks_u64 : UInt64
       @backing : Bytes
       @blocks : Pointer(UInt32)
 
@@ -326,8 +411,10 @@ module Querious
         end
         @num_bytes = num_bytes
         @num_blocks = num_bytes // BYTES_PER_BLOCK
+        @num_blocks_u64 = @num_blocks.to_u64
         # Allocate with 64-byte padding to guarantee 64-byte cache-line alignment.
-        @backing = Bytes.new(num_bytes + 64, 0_u8)
+        # `Bytes.new(size)` allocates zero-initialized memory via GC.malloc_atomic.
+        @backing = Bytes.new(num_bytes + 64)
         base_addr = @backing.to_unsafe.address
         aligned_addr = (base_addr + 63_u64) & ~63_u64
         @blocks = Pointer(UInt32).new(aligned_addr)
@@ -342,45 +429,59 @@ module Querious
       end
 
       # Inserts a pre-computed 64-bit hash into the SBBF (zero allocations).
+      # Keeps 8 contiguous `UInt32` lanes so LLVM SLP-vectorizes directly to NEON/AVX2.
       @[AlwaysInline]
       def insert_hash(h : UInt64) : Nil
-        block_idx = (((h >> 32) &* @num_blocks.to_u64) >> 32).to_i32
-        base = @blocks + (block_idx << 3)
+        block_idx = (h.unsafe_shr(32) &* @num_blocks_u64).unsafe_shr(32)
+        base = @blocks + block_idx.unsafe_shl(3)
         key = h.to_u32!
 
-        base[0] |= 1_u32 << ((key &* SALT.unsafe_fetch(0)) >> 27)
-        base[1] |= 1_u32 << ((key &* SALT.unsafe_fetch(1)) >> 27)
-        base[2] |= 1_u32 << ((key &* SALT.unsafe_fetch(2)) >> 27)
-        base[3] |= 1_u32 << ((key &* SALT.unsafe_fetch(3)) >> 27)
-        base[4] |= 1_u32 << ((key &* SALT.unsafe_fetch(4)) >> 27)
-        base[5] |= 1_u32 << ((key &* SALT.unsafe_fetch(5)) >> 27)
-        base[6] |= 1_u32 << ((key &* SALT.unsafe_fetch(6)) >> 27)
-        base[7] |= 1_u32 << ((key &* SALT.unsafe_fetch(7)) >> 27)
+        base[0] |= 1_u32.unsafe_shl((key &* 0x47b6137b_u32).unsafe_shr(27))
+        base[1] |= 1_u32.unsafe_shl((key &* 0x44974d91_u32).unsafe_shr(27))
+        base[2] |= 1_u32.unsafe_shl((key &* 0x8824ad5b_u32).unsafe_shr(27))
+        base[3] |= 1_u32.unsafe_shl((key &* 0xa2b7289d_u32).unsafe_shr(27))
+        base[4] |= 1_u32.unsafe_shl((key &* 0x705495c7_u32).unsafe_shr(27))
+        base[5] |= 1_u32.unsafe_shl((key &* 0x2df1424b_u32).unsafe_shr(27))
+        base[6] |= 1_u32.unsafe_shl((key &* 0x9efc4947_u32).unsafe_shr(27))
+        base[7] |= 1_u32.unsafe_shl((key &* 0x5c6bfb31_u32).unsafe_shr(27))
       end
 
-      # Probes a pre-computed 64-bit hash against the SBBF (zero allocations).
+      # Branchless SBBF probe over a single 256-bit block (zero allocations,
+      # zero branch mispredictions, LLVM SLP-vectorizable across 8 x UInt32 lanes).
+      # All 8 lane bits are set iff `(~base[i] & mask[i]) == 0` for every lane `i` in `0..7`.
       @[AlwaysInline]
       def might_contain_hash?(h : UInt64) : Bool
-        block_idx = (((h >> 32) &* @num_blocks.to_u64) >> 32).to_i32
-        base = @blocks + (block_idx << 3)
+        block_idx = (h.unsafe_shr(32) &* @num_blocks_u64).unsafe_shr(32)
+        base = @blocks + block_idx.unsafe_shl(3)
         key = h.to_u32!
 
-        return false if (base[0] & (1_u32 << ((key &* SALT.unsafe_fetch(0)) >> 27))) == 0_u32
-        return false if (base[1] & (1_u32 << ((key &* SALT.unsafe_fetch(1)) >> 27))) == 0_u32
-        return false if (base[2] & (1_u32 << ((key &* SALT.unsafe_fetch(2)) >> 27))) == 0_u32
-        return false if (base[3] & (1_u32 << ((key &* SALT.unsafe_fetch(3)) >> 27))) == 0_u32
-        return false if (base[4] & (1_u32 << ((key &* SALT.unsafe_fetch(4)) >> 27))) == 0_u32
-        return false if (base[5] & (1_u32 << ((key &* SALT.unsafe_fetch(5)) >> 27))) == 0_u32
-        return false if (base[6] & (1_u32 << ((key &* SALT.unsafe_fetch(6)) >> 27))) == 0_u32
-        (base[7] & (1_u32 << ((key &* SALT.unsafe_fetch(7)) >> 27))) != 0_u32
+        m0 = 1_u32.unsafe_shl((key &* 0x47b6137b_u32).unsafe_shr(27))
+        m1 = 1_u32.unsafe_shl((key &* 0x44974d91_u32).unsafe_shr(27))
+        m2 = 1_u32.unsafe_shl((key &* 0x8824ad5b_u32).unsafe_shr(27))
+        m3 = 1_u32.unsafe_shl((key &* 0xa2b7289d_u32).unsafe_shr(27))
+        m4 = 1_u32.unsafe_shl((key &* 0x705495c7_u32).unsafe_shr(27))
+        m5 = 1_u32.unsafe_shl((key &* 0x2df1424b_u32).unsafe_shr(27))
+        m6 = 1_u32.unsafe_shl((key &* 0x9efc4947_u32).unsafe_shr(27))
+        m7 = 1_u32.unsafe_shl((key &* 0x5c6bfb31_u32).unsafe_shr(27))
+
+        ((~base[0] & m0) |
+          (~base[1] & m1) |
+          (~base[2] & m2) |
+          (~base[3] & m3) |
+          (~base[4] & m4) |
+          (~base[5] & m5) |
+          (~base[6] & m6) |
+          (~base[7] & m7)) == 0_u32
       end
 
       # Typed insert helpers
+      @[AlwaysInline]
       def insert(value : Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | Float64 | Float32 | String | Bytes | Bool) : Nil
         insert_hash(Hasher.hash_value(value))
       end
 
       # Typed membership test helpers
+      @[AlwaysInline]
       def might_contain?(value : Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | Float64 | Float32 | String | Bytes | Bool) : Bool
         might_contain_hash?(Hasher.hash_value(value))
       end
@@ -462,6 +563,15 @@ module Querious
         case col
         when Columnar::Int64Array
           ptr = col.values_ptr
+          if !has_nulls && selection.nil?
+            len = col.length
+            r = 0
+            while r < len
+              insert_hash(Hasher.xxh64_u64(ptr[r].to_u64!))
+              r += 1
+            end
+            return len.to_i64
+          end
           each_physical_row(col.length, selection) do |r|
             next if has_nulls && col.null?(r)
             insert_hash(Hasher.hash_i64(ptr[r]))
@@ -469,6 +579,15 @@ module Querious
           end
         when Columnar::Int32Array
           ptr = col.values_ptr
+          if !has_nulls && selection.nil?
+            len = col.length
+            r = 0
+            while r < len
+              insert_hash(Hasher.xxh64_u32(ptr[r].to_u32!))
+              r += 1
+            end
+            return len.to_i64
+          end
           each_physical_row(col.length, selection) do |r|
             next if has_nulls && col.null?(r)
             insert_hash(Hasher.hash_i32(ptr[r]))
@@ -485,7 +604,7 @@ module Querious
           ptr = col.values_ptr
           each_physical_row(col.length, selection) do |r|
             next if has_nulls && col.null?(r)
-            insert_hash(Hasher.hash_u64(ptr[r].to_u64))
+            insert_hash(Hasher.hash_u32(ptr[r]))
             inserted += 1_i64
           end
         when Columnar::Float64Array
@@ -506,14 +625,14 @@ module Querious
           each_physical_row(col.length, selection) do |r|
             next if has_nulls && col.null?(r)
             raw = col.raw_bytes(r)
-            insert_hash(Hasher.hash_bytes(raw.to_unsafe, raw.size))
+            insert_hash(Hasher.xxh64_bytes(raw.to_unsafe, raw.size))
             inserted += 1_i64
           end
         when Columnar::BinaryViewArray
           each_physical_row(col.length, selection) do |r|
             next if has_nulls && col.null?(r)
             raw = col.raw_bytes(r)
-            insert_hash(Hasher.hash_bytes(raw.to_unsafe, raw.size))
+            insert_hash(Hasher.xxh64_bytes(raw.to_unsafe, raw.size))
             inserted += 1_i64
           end
         else
@@ -561,11 +680,23 @@ module Querious
         case col
         when Columnar::Int64Array
           ptr = col.values_ptr
-          each_physical_row(col.length, selection) do |r|
-            next if has_nulls && col.null?(r)
-            if might_contain_hash?(Hasher.hash_i64(ptr[r]))
-              out_ptr[count] = r.to_u32
-              count += 1
+          if !has_nulls && selection.nil?
+            len = col.length
+            r = 0
+            while r < len
+              if might_contain_hash?(Hasher.xxh64_u64(ptr[r].to_u64!))
+                out_ptr[count] = r.to_u32
+                count += 1
+              end
+              r += 1
+            end
+          else
+            each_physical_row(col.length, selection) do |r|
+              next if has_nulls && col.null?(r)
+              if might_contain_hash?(Hasher.hash_i64(ptr[r]))
+                out_ptr[count] = r.to_u32
+                count += 1
+              end
             end
           end
         when Columnar::Int32Array
@@ -590,7 +721,7 @@ module Querious
           ptr = col.values_ptr
           each_physical_row(col.length, selection) do |r|
             next if has_nulls && col.null?(r)
-            if might_contain_hash?(Hasher.hash_u64(ptr[r].to_u64))
+            if might_contain_hash?(Hasher.hash_u32(ptr[r]))
               out_ptr[count] = r.to_u32
               count += 1
             end

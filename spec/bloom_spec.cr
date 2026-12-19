@@ -60,27 +60,62 @@ describe Querious::Bloom do
       actual_fpp.should be <= (target_fpp * 2.0)
     end
 
-    it "supports all typed values with zero false negatives" do
+    it "supports all typed values with Parquet XXH64 semantics and zero false negatives" do
       bf = Querious::Bloom::SplitBlockBloomFilter.for_expected_ndv(1_000_i64, 0.01)
 
       bf.insert(42_i64)
       bf.insert(-999_i32)
       bf.insert(123456789_u64)
+      bf.insert(98765_u32)
       bf.insert(3.14159_f64)
+      bf.insert(2.5_f32)
       bf.insert(-0.0_f64)
       bf.insert("short")
       bf.insert("a-longer-out-of-line-string-key-value-12345")
+      bf.insert("a-much-longer-string-exceeding-64-bytes-for-xxh64-multi-stripe-hashing-path-0123456789")
       bf.insert(Bytes[0xde, 0xad, 0xbe, 0xef])
 
       bf.might_contain?(42_i64).should be_true
-      bf.might_contain?(42_i32).should be_true
       bf.might_contain?(-999_i32).should be_true
       bf.might_contain?(123456789_u64).should be_true
+      bf.might_contain?(98765_u32).should be_true
       bf.might_contain?(3.14159_f64).should be_true
-      bf.might_contain?(0.0_f64).should be_true
+      bf.might_contain?(2.5_f32).should be_true
+      bf.might_contain?(-0.0_f64).should be_true
       bf.might_contain?("short").should be_true
       bf.might_contain?("a-longer-out-of-line-string-key-value-12345").should be_true
+      bf.might_contain?("a-much-longer-string-exceeding-64-bytes-for-xxh64-multi-stripe-hashing-path-0123456789").should be_true
       bf.might_contain?(Bytes[0xde, 0xad, 0xbe, 0xef]).should be_true
+    end
+
+    it "matches official Apache Parquet XXH64 (seed=0) and Spark/parquet-mr SBBF fixture bit-for-bit" do
+      # Official XXH64("", seed=0) test vector
+      Querious::Bloom::Hasher.hash_string("").should eq(17241709254077376921_u64)
+
+      # Verify inline fast paths match raw little-endian byte hashing identically
+      [0_u64, 1_u64, 42_u64, 0x0102030405060708_u64, UInt64::MAX].each do |v|
+        buf = Bytes.new(8)
+        IO::ByteFormat::LittleEndian.encode(v, buf)
+        Querious::Bloom::Hasher.xxh64_u64(v).should eq(Querious::Bloom::Hasher.xxh64_bytes(buf.to_unsafe, 8))
+      end
+
+      [0_u32, 1_u32, 42_u32, 0x01020304_u32, UInt32::MAX].each do |v|
+        buf = Bytes.new(4)
+        IO::ByteFormat::LittleEndian.encode(v, buf)
+        Querious::Bloom::Hasher.xxh64_u32(v).should eq(Querious::Bloom::Hasher.xxh64_bytes(buf.to_unsafe, 4))
+      end
+
+      # Official Parquet SBBF fixture produced by parquet-mr / Spark for "a0".."a9"
+      fixture = Bytes[
+        200, 1, 80, 20, 64, 68, 8, 109, 6, 37, 4, 67, 144, 80, 96, 32,
+        8, 132, 43, 33, 0, 5, 99, 65, 2, 0, 224, 44, 64, 78, 96, 4,
+      ]
+      loaded = Querious::Bloom::SplitBlockBloomFilter.from_bytes(fixture)
+      10.times { |i| loaded.might_contain?("a#{i}").should be_true }
+
+      rebuilt = Querious::Bloom::SplitBlockBloomFilter.new(32)
+      10.times { |i| rebuilt.insert("a#{i}") }
+      rebuilt.to_bytes.should eq(fixture)
     end
 
     it "supports bitwise OR merge! and Parquet-compatible binary serialization" do
@@ -629,6 +664,56 @@ describe Querious::Bloom do
       ensure
         tl.release
         tr.release
+      end
+
+      pool.used_bytes.should eq(0_i64)
+      pool.live_allocations.should eq(0_i64)
+    end
+
+    it "handles Int32 join pushdown (4-byte XXH64) and >4096-match dense Int64 spill with zero leaks" do
+      pool = make_checked_pool
+      env = Querious::RuntimeEnv.new(memory_pool: pool)
+      session = Querious::Session.new(runtime_env: env)
+      rule = Querious::Bloom::BloomPushdownRule.new(fpp: 0.01)
+      session.physical_optimizer.add_rule(rule)
+
+      # 1. Int32 join pushdown
+      s32 = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int32, nullable: false),
+      ])
+      l32 = Querious::Columnar::Int32Array.from_values(Array(Int32).new(1000) { |i| i.to_i32 }, pool: pool)
+      r32 = Querious::Columnar::Int32Array.from_values([10_i32, 500_i32, 999_i32], pool: pool)
+      tl32 = session.register_batches("l32", s32, [Querious::Columnar::RecordBatch.new(s32, [l32.as(Querious::Columnar::ColumnArray)])])
+      tr32 = session.register_batches("r32", s32, [Querious::Columnar::RecordBatch.new(s32, [r32.as(Querious::Columnar::ColumnArray)])])
+
+      # 2. Dense Int64 join matching > 4096 rows in a single batch (exercises Phase 2 spill buffer)
+      s64 = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+      l64 = Querious::Columnar::Int64Array.from_values(Array(Int64).new(10_000) { |i| (i % 100).to_i64 }, pool: pool)
+      r64 = Querious::Columnar::Int64Array.from_values(Array(Int64).new(60) { |i| i.to_i64 }, pool: pool)
+      tl64 = session.register_batches("l64", s64, [Querious::Columnar::RecordBatch.new(s64, [l64.as(Querious::Columnar::ColumnArray)])])
+      tr64 = session.register_batches("r64", s64, [Querious::Columnar::RecordBatch.new(s64, [r64.as(Querious::Columnar::ColumnArray)])])
+
+      begin
+        res32 = session.collect(session.sql("SELECT COUNT(*) FROM l32 INNER JOIN r32 ON l32.k = r32.k"))
+        begin
+          collect_i64_column(res32, 0).should eq([3_i64])
+        ensure
+          res32.each(&.release)
+        end
+
+        res64 = session.collect(session.sql("SELECT COUNT(*) FROM l64 INNER JOIN r64 ON l64.k = r64.k"))
+        begin
+          collect_i64_column(res64, 0).should eq([6_000_i64])
+        ensure
+          res64.each(&.release)
+        end
+      ensure
+        tl32.release
+        tr32.release
+        tl64.release
+        tr64.release
       end
 
       pool.used_bytes.should eq(0_i64)

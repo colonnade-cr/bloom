@@ -127,6 +127,7 @@ module Querious
       getter fpp : Float64
       getter filters : Array(SplitBlockBloomFilter)
       getter batch_count : Int32
+      getter column_type : Columnar::DataType?
 
       def self.build(
         column_name : String,
@@ -134,19 +135,38 @@ module Querious
         fpp : Float64 = 0.01,
       ) : BloomIndex
         filters = Array(SplitBlockBloomFilter).new(batches.size)
+        col_type : Columnar::DataType? = nil
         batches.each do |batch|
           col_idx = batch.schema.index_of(column_name)
+          col_type ||= batch.schema[col_idx].data_type
           col = batch[col_idx]
           ndv = Math.max(16_i64, batch.row_count.to_i64)
           bf = SplitBlockBloomFilter.for_expected_ndv(ndv, fpp)
           bf.insert_column(col, batch.selection)
           filters << bf
         end
-        new(column_name, filters, fpp)
+        new(column_name, filters, fpp, col_type)
       end
 
-      def initialize(@column_name : String, @filters : Array(SplitBlockBloomFilter), @fpp : Float64 = 0.01)
+      def initialize(
+        @column_name : String,
+        @filters : Array(SplitBlockBloomFilter),
+        @fpp : Float64 = 0.01,
+        @column_type : Columnar::DataType? = nil,
+      )
         @batch_count = @filters.size
+      end
+
+      private def hash_literal(lit : ScalarValue) : UInt64?
+        return nil if lit.null?
+        if ct = @column_type
+          if lit.data_type.kind != ct.kind
+            if casted = lit.cast_to(ct, strict: false)
+              return Hasher.hash_scalar(casted)
+            end
+          end
+        end
+        Hasher.hash_scalar(lit)
       end
 
       def index_kind : String
@@ -177,7 +197,7 @@ module Querious
               if op.eq?
                 if lit.null?
                   matched = [] of Int32
-                elsif h = Hasher.hash_scalar(lit)
+                elsif h = hash_literal(lit)
                   matched = [] of Int32
                   @filters.each_with_index do |bf, idx|
                     matched << idx if bf.might_contain_hash?(h)
@@ -187,7 +207,7 @@ module Querious
             elsif in_vals = extract_in_list(conj, @column_name)
               hashes = [] of UInt64
               in_vals.each do |sv|
-                if h = Hasher.hash_scalar(sv)
+                if h = hash_literal(sv)
                   hashes << h
                 end
               end
