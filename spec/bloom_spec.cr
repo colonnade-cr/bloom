@@ -186,6 +186,113 @@ describe Querious::Bloom do
       pool.used_bytes.should eq(0_i64)
       pool.live_allocations.should eq(0_i64)
     end
+
+    it "matches single-element insert bit-for-bit across all batch slice and column helpers" do
+      pool = make_checked_pool
+
+      # Test non-multiples of 4 (0, 1, 2, 3, 4, 5, 7, 17, 1001) across typed slice helpers
+      [0, 1, 2, 3, 4, 5, 7, 17, 1001].each do |n|
+        # Int64 slice
+        i64_vals = Array(Int64).new(n) { |i| (i.to_i64 * 987654321_i64) - 500_i64 }
+        ref_i64 = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_i64 = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        i64_vals.each { |v| ref_i64.insert_i64(v) }
+        bat_i64.insert_int64_slice(i64_vals)
+        bat_i64.to_bytes.should eq(ref_i64.to_bytes)
+        i64_vals.each { |v| bat_i64.might_contain_i64?(v).should be_true }
+
+        # UInt64 slice
+        u64_vals = Array(UInt64).new(n) { |i| (i.to_u64 &* 0x9E3779B185EBCA87_u64) ^ 0x55AA_u64 }
+        ref_u64 = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_u64 = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        u64_vals.each { |v| ref_u64.insert_u64(v) }
+        bat_u64.insert_uint64_slice(u64_vals)
+        bat_u64.to_bytes.should eq(ref_u64.to_bytes)
+        u64_vals.each { |v| bat_u64.might_contain_u64?(v).should be_true }
+
+        # Int32 slice
+        i32_vals = Array(Int32).new(n) { |i| (i * 12345) - 7000 }
+        ref_i32 = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_i32 = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        i32_vals.each { |v| ref_i32.insert_i32(v) }
+        bat_i32.insert_int32_slice(i32_vals)
+        bat_i32.to_bytes.should eq(ref_i32.to_bytes)
+        i32_vals.each { |v| bat_i32.might_contain_i32?(v).should be_true }
+
+        # UInt32 slice
+        u32_vals = Array(UInt32).new(n) { |i| (i.to_u32 &* 2654435761_u32) }
+        ref_u32 = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_u32 = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        u32_vals.each { |v| ref_u32.insert_u32(v) }
+        bat_u32.insert_uint32_slice(u32_vals)
+        bat_u32.to_bytes.should eq(ref_u32.to_bytes)
+        u32_vals.each { |v| bat_u32.might_contain_u32?(v).should be_true }
+
+        # Pre-computed hashes slice
+        hashes = Array(UInt64).new(n) { |i| Querious::Bloom::Hasher.hash_i64(i.to_i64) }
+        ref_h = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_h = Querious::Bloom::SplitBlockBloomFilter.new(1024)
+        hashes.each { |h| ref_h.insert_hash(h) }
+        bat_h.insert_hashes(hashes)
+        bat_h.to_bytes.should eq(ref_h.to_bytes)
+        hashes.each { |h| bat_h.check_hash(h).should be_true }
+      end
+
+      # Non-power-of-2 block count (96 bytes = 3 blocks) parity with Lemire formula
+      np2_ref = Querious::Bloom::SplitBlockBloomFilter.new(96)
+      np2_bat = Querious::Bloom::SplitBlockBloomFilter.new(96)
+      vals_np2 = Array(Int64).new(33) { |i| i.to_i64 * 17_i64 }
+      vals_np2.each { |v| np2_ref.insert(v) }
+      np2_bat.insert_int64_slice(vals_np2)
+      np2_bat.to_bytes.should eq(np2_ref.to_bytes)
+
+      # Column insert + probe parity across all dense & nullable typed columns
+      n_rows = 37
+      c_i64 = Querious::Columnar::Int64Array.from_values(Array(Int64).new(n_rows) { |i| i.to_i64 * 11_i64 }, pool: pool)
+      c_u64 = Querious::Columnar::UInt64Array.from_values(Array(UInt64).new(n_rows) { |i| i.to_u64 * 13_u64 }, pool: pool)
+      c_i32 = Querious::Columnar::Int32Array.from_values(Array(Int32).new(n_rows) { |i| i.to_i32 - 10 }, pool: pool)
+      c_u32 = Querious::Columnar::UInt32Array.from_values(Array(UInt32).new(n_rows) { |i| i.to_u32 + 100_u32 }, pool: pool)
+      c_f64 = Querious::Columnar::Float64Array.from_values(Array(Float64).new(n_rows) { |i| i.to_f64 * 0.25 }, pool: pool)
+      c_f32 = Querious::Columnar::Float32Array.from_values(Array(Float32).new(n_rows) { |i| i.to_f32 * 0.5_f32 }, pool: pool)
+      c_str = Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n_rows) { |i| i.even? ? "k-#{i}" : "long-out-of-line-string-key-#{i}" }, pool: pool)
+      c_null = Querious::Columnar::Int64Array.from_nullable(Array(Int64?).new(n_rows) { |i| (i % 3 == 0) ? nil : i.to_i64 }, pool: pool)
+
+      begin
+        [c_i64, c_u64, c_i32, c_u32, c_f64, c_f32, c_str, c_null].each do |col|
+          bf_col = Querious::Bloom::SplitBlockBloomFilter.new(2048)
+          bf_ref = Querious::Bloom::SplitBlockBloomFilter.new(2048)
+          inserted = bf_col.insert_column(col)
+          expected_non_null = 0_i64
+          col.length.times do |r|
+            if h = Querious::Bloom::Hasher.hash_column_row(col, r)
+              bf_ref.insert_hash(h)
+              expected_non_null += 1_i64
+            end
+          end
+          inserted.should eq(expected_non_null)
+          bf_col.to_bytes.should eq(bf_ref.to_bytes)
+
+          sel = bf_col.probe_column(col, nil, pool: pool)
+          begin
+            sel.length.should eq(expected_non_null.to_i32)
+          ensure
+            sel.release
+          end
+        end
+      ensure
+        c_i64.release
+        c_u64.release
+        c_i32.release
+        c_u32.release
+        c_f64.release
+        c_f32.release
+        c_str.release
+        c_null.release
+      end
+
+      pool.used_bytes.should eq(0_i64)
+      pool.live_allocations.should eq(0_i64)
+    end
   end
 
   describe Querious::Bloom::MinMaxFilter do
