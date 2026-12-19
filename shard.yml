@@ -1,0 +1,20 @@
+name: querious-bloom
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Split-block Bloom filters (Parquet/DataFusion SBBF), dynamic runtime join
+  predicate pushdown, and pluggable secondary indexes for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-columnar:
+    github: querious-cr/columnar
+    branch: main
+  querious-engine:
+    github: querious-cr/engine
+    branch: main
