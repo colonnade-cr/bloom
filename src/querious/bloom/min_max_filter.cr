@@ -1,4 +1,4 @@
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   module Bloom
@@ -100,10 +100,10 @@ module Querious
       end
 
       # Ingests all rows of `col` (respecting optional `SelectionVector`).
-      def update_column(col : Columnar::ColumnArray, selection : Columnar::SelectionVector? = nil) : Nil
+      def update_column(col : Arrow::ColumnArray, selection : Arrow::SelectionVector? = nil) : Nil
         has_nulls = col.null_count > 0
         case col
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           ptr = col.values_ptr
           each_row(col.length, selection) do |r|
             if has_nulls && col.null?(r)
@@ -112,7 +112,7 @@ module Querious
               update(ptr[r])
             end
           end
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           ptr = col.values_ptr
           each_row(col.length, selection) do |r|
             if has_nulls && col.null?(r)
@@ -121,7 +121,7 @@ module Querious
               update(ptr[r].to_i64)
             end
           end
-        when Columnar::Int16Array
+        when Arrow::Int16Array
           ptr = col.values_ptr
           each_row(col.length, selection) do |r|
             if has_nulls && col.null?(r)
@@ -130,7 +130,7 @@ module Querious
               update(ptr[r].to_i64)
             end
           end
-        when Columnar::Int8Array
+        when Arrow::Int8Array
           ptr = col.values_ptr
           each_row(col.length, selection) do |r|
             if has_nulls && col.null?(r)
@@ -139,7 +139,7 @@ module Querious
               update(ptr[r].to_i64)
             end
           end
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           ptr = col.values_ptr
           each_row(col.length, selection) do |r|
             if has_nulls && col.null?(r)
@@ -148,7 +148,7 @@ module Querious
               update(ptr[r])
             end
           end
-        when Columnar::Float32Array
+        when Arrow::Float32Array
           ptr = col.values_ptr
           each_row(col.length, selection) do |r|
             if has_nulls && col.null?(r)
@@ -157,7 +157,7 @@ module Querious
               update(ptr[r].to_f64)
             end
           end
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           each_row(col.length, selection) do |r|
             if has_nulls && col.null?(r)
               @null_count += 1_i64
@@ -278,7 +278,7 @@ module Querious
       end
 
       @[AlwaysInline]
-      private def each_row(length : Int32, selection : Columnar::SelectionVector?, &)
+      private def each_row(length : Int32, selection : Arrow::SelectionVector?, &)
         if sel = selection
           sel_ptr = sel.indices_ptr
           sel.length.times { |i| yield sel_ptr[i].to_i32 }

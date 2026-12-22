@@ -1,5 +1,5 @@
 require "set"
-require "querious-columnar"
+require "querious-common"
 require "querious-engine"
 require "./sbbf"
 require "./min_max_filter"
@@ -127,15 +127,15 @@ module Querious
       getter fpp : Float64
       getter filters : Array(SplitBlockBloomFilter)
       getter batch_count : Int32
-      getter column_type : Columnar::DataType?
+      getter column_type : Arrow::DataType?
 
       def self.build(
         column_name : String,
-        batches : Array(Columnar::RecordBatch),
+        batches : Array(Arrow::RecordBatch),
         fpp : Float64 = 0.01,
       ) : BloomIndex
         filters = Array(SplitBlockBloomFilter).new(batches.size)
-        col_type : Columnar::DataType? = nil
+        col_type : Arrow::DataType? = nil
         batches.each do |batch|
           col_idx = batch.schema.index_of(column_name)
           col_type ||= batch.schema[col_idx].data_type
@@ -152,7 +152,7 @@ module Querious
         @column_name : String,
         @filters : Array(SplitBlockBloomFilter),
         @fpp : Float64 = 0.01,
-        @column_type : Columnar::DataType? = nil,
+        @column_type : Arrow::DataType? = nil,
       )
         @batch_count = @filters.size
       end
@@ -248,7 +248,7 @@ module Querious
 
       def self.build(
         column_name : String,
-        batches : Array(Columnar::RecordBatch),
+        batches : Array(Arrow::RecordBatch),
       ) : ZoneMapIndex
         zones = Array(ZoneEntry).new(batches.size)
         batches.each do |batch|
@@ -592,7 +592,7 @@ module Querious
 
       def self.build(
         column_name : String,
-        batches : Array(Columnar::RecordBatch),
+        batches : Array(Arrow::RecordBatch),
       ) : BitmapIndex
         postings = Array(Hash(KeyValue, ChunkedBitmap)).new(batches.size)
         null_postings = Array(ChunkedBitmap).new(batches.size)
@@ -632,7 +632,7 @@ module Querious
       end
 
       private def self.ingest_cell(
-        col : Columnar::ColumnArray,
+        col : Arrow::ColumnArray,
         r : Int32,
         has_nulls : Bool,
         b_map : Hash(KeyValue, ChunkedBitmap),
@@ -648,21 +648,21 @@ module Querious
         bm.add(r.to_u32)
       end
 
-      private def self.extract_key(col : Columnar::ColumnArray, r : Int32) : KeyValue?
+      private def self.extract_key(col : Arrow::ColumnArray, r : Int32) : KeyValue?
         case col
-        when Columnar::Int64Array      then col.raw_value(r)
-        when Columnar::Int32Array      then col.raw_value(r).to_i64
-        when Columnar::Int16Array      then col.raw_value(r).to_i64
-        when Columnar::Int8Array       then col.raw_value(r).to_i64
-        when Columnar::UInt32Array     then col.raw_value(r).to_i64
-        when Columnar::UInt16Array     then col.raw_value(r).to_i64
-        when Columnar::UInt8Array      then col.raw_value(r).to_i64
-        when Columnar::Float64Array    then col.raw_value(r)
-        when Columnar::Float32Array    then col.raw_value(r).to_f64
-        when Columnar::Utf8ViewArray   then String.new(col.raw_bytes(r))
-        when Columnar::BooleanArray    then col.raw_value(r)
-        when Columnar::DictionaryArray then extract_key(col.values, col.keys.raw_value(r).to_i32)
-        else                                nil
+        when Arrow::Int64Array      then col.raw_value(r)
+        when Arrow::Int32Array      then col.raw_value(r).to_i64
+        when Arrow::Int16Array      then col.raw_value(r).to_i64
+        when Arrow::Int8Array       then col.raw_value(r).to_i64
+        when Arrow::UInt32Array     then col.raw_value(r).to_i64
+        when Arrow::UInt16Array     then col.raw_value(r).to_i64
+        when Arrow::UInt8Array      then col.raw_value(r).to_i64
+        when Arrow::Float64Array    then col.raw_value(r)
+        when Arrow::Float32Array    then col.raw_value(r).to_f64
+        when Arrow::Utf8ViewArray   then String.new(col.raw_bytes(r))
+        when Arrow::BooleanArray    then col.raw_value(r)
+        when Arrow::DictionaryArray then extract_key(col.values, col.keys.raw_value(r).to_i32)
+        else                             nil
         end
       end
 
@@ -812,8 +812,8 @@ module Querious
     class IndexedTableProvider
       include Querious::TableProvider
 
-      getter schema : Columnar::Schema
-      getter batches : Array(Columnar::RecordBatch)
+      getter schema : Arrow::Schema
+      getter batches : Array(Arrow::RecordBatch)
       getter indexes : Array(IndexProvider)
 
       @total_batches_evaluated = Atomic(Int64).new(0_i64)
@@ -824,8 +824,8 @@ module Querious
       @owns_batches : Bool
 
       def initialize(
-        @schema : Columnar::Schema,
-        @batches : Array(Columnar::RecordBatch),
+        @schema : Arrow::Schema,
+        @batches : Array(Arrow::RecordBatch),
         @indexes : Array(IndexProvider) = [] of IndexProvider,
         @owns_batches : Bool = false,
       )
@@ -842,7 +842,7 @@ module Querious
           new(provider.schema, provider.batches, indexes, owns_batches: false)
         else
           plan = provider.scan(nil, [] of LogicalExpr, nil)
-          collected = [] of Columnar::RecordBatch
+          collected = [] of Arrow::RecordBatch
           plan.output_partitions.times do |p|
             stream = plan.execute(p, context)
             stream.each_batch { |b| collected << b }
@@ -946,7 +946,7 @@ module Querious
         @batches_scanned.add(selected_ids.size.to_i64)
         @queries_accelerated.add(1_i64) unless candidate_ids.nil?
 
-        selected_batches = Array(Columnar::RecordBatch).new(selected_ids.size)
+        selected_batches = Array(Arrow::RecordBatch).new(selected_ids.size)
         row_selections = Array(Array(UInt32)?).new(selected_ids.size)
 
         selected_ids.each do |b_idx|
@@ -1019,8 +1019,8 @@ module Querious
     # Streams only index-surviving batches and applies optional row-level
     # `SelectionVector`s (from `BitmapIndex`) zero-copy.
     class IndexedScanExec < ExecutionPlan
-      getter schema : Columnar::Schema
-      getter batches : Array(Columnar::RecordBatch)
+      getter schema : Arrow::Schema
+      getter batches : Array(Arrow::RecordBatch)
       getter row_selections : Array(Array(UInt32)?)
       getter projection : Array(Int32)?
       getter fetch : Int64?
@@ -1028,11 +1028,11 @@ module Querious
       getter total_batches : Int32
       getter pruned_batches : Int32
 
-      @full_schema : Columnar::Schema
+      @full_schema : Arrow::Schema
 
       def initialize(
-        full_schema : Columnar::Schema,
-        @batches : Array(Columnar::RecordBatch),
+        full_schema : Arrow::Schema,
+        @batches : Array(Arrow::RecordBatch),
         @row_selections : Array(Array(UInt32)?),
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
@@ -1099,7 +1099,7 @@ module Querious
           raise ArgumentError.new("IndexedScanExec partition #{partition} out of range 0...#{@partitions}")
         end
 
-        shard_batches = [] of Columnar::RecordBatch
+        shard_batches = [] of Arrow::RecordBatch
         shard_sels = [] of Array(UInt32)?
         if @partitions == 1
           shard_batches = @batches
@@ -1129,9 +1129,9 @@ module Querious
       end
 
       private class IndexedScanStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
-        @batches : Array(Columnar::RecordBatch)
+        @batches : Array(Arrow::RecordBatch)
         @row_selections : Array(Array(UInt32)?)
         @projection : Array(Int32)?
         @remaining : Int64?
@@ -1140,8 +1140,8 @@ module Querious
         @state : Int32 = 0 # 0=batches, 1=watermark, 2=eos
 
         def initialize(
-          @schema : Columnar::Schema,
-          @batches : Array(Columnar::RecordBatch),
+          @schema : Arrow::Schema,
+          @batches : Array(Arrow::RecordBatch),
           @row_selections : Array(Array(UInt32)?),
           @projection : Array(Int32)?,
           @remaining : Int64?,
@@ -1171,9 +1171,9 @@ module Querious
                       end
 
               if rids
-                sel = Columnar::SelectionVector.from_indices(rids, pool: @context.memory_pool)
+                sel = Arrow::SelectionVector.from_indices(rids, pool: @context.memory_pool)
                 filtered = begin
-                  Columnar::RecordBatch.new(
+                  Arrow::RecordBatch.new(
                     batch.schema,
                     batch.columns.map(&.retain),
                     batch.physical_row_count,

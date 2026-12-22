@@ -97,7 +97,7 @@ end
 json_mode = ARGV.includes?("--json")
 results = [] of BenchResult
 sink = 0_i64
-pool = Querious::Columnar::MemoryPool.new
+pool = Arrow::MemoryPool.new
 
 # 1. SBBF insert + probe (100k Int64 keys)
 bf_i64 = Querious::Bloom::SplitBlockBloomFilter.for_expected_ndv(100_000_i64, 0.01)
@@ -114,7 +114,7 @@ end
 # 2. Vectorized SBBF filter_column on 65,536 Utf8View strings
 str_bf = Querious::Bloom::SplitBlockBloomFilter.for_expected_ndv(1_000_i64, 0.01)
 500.times { |i| str_bf.insert("trace-id-abcdef-#{i}") }
-str_col = Querious::Columnar::Utf8ViewArray.from_values(
+str_col = Arrow::Utf8ViewArray.from_values(
   Array(String).new(65_536) { |i| "trace-id-abcdef-#{i}" },
   pool: pool,
 )
@@ -131,23 +131,23 @@ env = Querious::RuntimeEnv.new(memory_pool: pool)
 session = Querious::Session.new(runtime_env: env)
 session.physical_optimizer.add_rule(Querious::Bloom::BloomPushdownRule.new(fpp: 0.01))
 
-fact_schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.int64, nullable: false),
+fact_schema = Arrow::Schema.new([
+  Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("amount", Arrow::DataType.int64, nullable: false),
 ])
-fact_batches = Array(Querious::Columnar::RecordBatch).new(25) do |b|
+fact_batches = Array(Arrow::RecordBatch).new(25) do |b|
   base = b.to_i64 * 4_000_i64
-  ids = Querious::Columnar::Int64Array.from_values(Array(Int64).new(4_000) { |i| base + i }, pool: pool)
-  amts = Querious::Columnar::Int64Array.from_values(Array(Int64).new(4_000) { |i| (base + i) & 1023_i64 }, pool: pool)
-  Querious::Columnar::RecordBatch.new(fact_schema, [ids.as(Querious::Columnar::ColumnArray), amts.as(Querious::Columnar::ColumnArray)])
+  ids = Arrow::Int64Array.from_values(Array(Int64).new(4_000) { |i| base + i }, pool: pool)
+  amts = Arrow::Int64Array.from_values(Array(Int64).new(4_000) { |i| (base + i) & 1023_i64 }, pool: pool)
+  Arrow::RecordBatch.new(fact_schema, [ids.as(Arrow::ColumnArray), amts.as(Arrow::ColumnArray)])
 end
 fact_tbl = session.register_batches("fact_orders", fact_schema, fact_batches)
 
-dim_schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("dim_id", Querious::Columnar::DataType.int64, nullable: false),
+dim_schema = Arrow::Schema.new([
+  Arrow::Field.new("dim_id", Arrow::DataType.int64, nullable: false),
 ])
-dim_ids = Querious::Columnar::Int64Array.from_values((50_000_i64...50_100_i64).to_a, pool: pool)
-dim_tbl = session.register_batches("dim_targets", dim_schema, [Querious::Columnar::RecordBatch.new(dim_schema, [dim_ids.as(Querious::Columnar::ColumnArray)])])
+dim_ids = Arrow::Int64Array.from_values((50_000_i64...50_100_i64).to_a, pool: pool)
+dim_tbl = session.register_batches("dim_targets", dim_schema, [Arrow::RecordBatch.new(dim_schema, [dim_ids.as(Arrow::ColumnArray)])])
 
 join_sql = "SELECT SUM(f.amount) FROM fact_orders f INNER JOIN dim_targets d ON f.id = d.dim_id"
 results << run_bench("bloom_join_pushdown_100k", 100_000_i64, "rows/s", warmup: 2, iterations: 10) do

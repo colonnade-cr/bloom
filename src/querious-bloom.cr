@@ -1,4 +1,4 @@
-require "querious-columnar"
+require "querious-common"
 require "querious-engine"
 
 require "./querious/bloom/sbbf"

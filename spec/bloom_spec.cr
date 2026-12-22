@@ -1,13 +1,13 @@
 require "./spec_helper"
 
-private def make_checked_pool : Querious::Columnar::MemoryPool
-  Querious::Columnar::MemoryPool.new(max_cache_bytes: 0_i64)
+private def make_checked_pool : Arrow::MemoryPool
+  Arrow::MemoryPool.new(max_cache_bytes: 0_i64)
 end
 
-private def collect_i64_column(batches : Array(Querious::Columnar::RecordBatch), col_idx : Int32) : Array(Int64)
+private def collect_i64_column(batches : Array(Arrow::RecordBatch), col_idx : Int32) : Array(Int64)
   out = [] of Int64
   batches.each do |b|
-    col = b[col_idx].as(Querious::Columnar::Int64Array)
+    col = b[col_idx].as(Arrow::Int64Array)
     if sel = b.selection
       sel.length.times { |i| out << col.raw_value(sel[i].to_i32) }
     else
@@ -17,10 +17,10 @@ private def collect_i64_column(batches : Array(Querious::Columnar::RecordBatch),
   out
 end
 
-private def collect_str_column(batches : Array(Querious::Columnar::RecordBatch), col_idx : Int32) : Array(String)
+private def collect_str_column(batches : Array(Arrow::RecordBatch), col_idx : Int32) : Array(String)
   out = [] of String
   batches.each do |b|
-    col = b[col_idx].as(Querious::Columnar::Utf8ViewArray)
+    col = b[col_idx].as(Arrow::Utf8ViewArray)
     if sel = b.selection
       sel.length.times { |i| out << String.new(col.raw_bytes(sel[i].to_i32)) }
     else
@@ -155,7 +155,7 @@ describe Querious::Bloom do
         "beta",
         "miss-long-out-of-line-string-nope",
       ]
-      col = Querious::Columnar::Utf8ViewArray.from_nullable(vals, pool: pool)
+      col = Arrow::Utf8ViewArray.from_nullable(vals, pool: pool)
       sel = bf.filter_column(col, nil, pool: pool)
 
       begin
@@ -166,7 +166,7 @@ describe Querious::Bloom do
         ids.includes?(3_u32).should be_false # null excluded
 
         # Also test with an incoming SelectionVector
-        sub_in = Querious::Columnar::SelectionVector.from_indices([0_u32, 1_u32, 3_u32, 4_u32], pool: pool)
+        sub_in = Arrow::SelectionVector.from_indices([0_u32, 1_u32, 3_u32, 4_u32], pool: pool)
         sub_out = bf.filter_column(col, sub_in, pool: pool)
         begin
           sub_ids = sub_out.to_a
@@ -248,14 +248,14 @@ describe Querious::Bloom do
 
       # Column insert + probe parity across all dense & nullable typed columns
       n_rows = 37
-      c_i64 = Querious::Columnar::Int64Array.from_values(Array(Int64).new(n_rows) { |i| i.to_i64 * 11_i64 }, pool: pool)
-      c_u64 = Querious::Columnar::UInt64Array.from_values(Array(UInt64).new(n_rows) { |i| i.to_u64 * 13_u64 }, pool: pool)
-      c_i32 = Querious::Columnar::Int32Array.from_values(Array(Int32).new(n_rows) { |i| i.to_i32 - 10 }, pool: pool)
-      c_u32 = Querious::Columnar::UInt32Array.from_values(Array(UInt32).new(n_rows) { |i| i.to_u32 + 100_u32 }, pool: pool)
-      c_f64 = Querious::Columnar::Float64Array.from_values(Array(Float64).new(n_rows) { |i| i.to_f64 * 0.25 }, pool: pool)
-      c_f32 = Querious::Columnar::Float32Array.from_values(Array(Float32).new(n_rows) { |i| i.to_f32 * 0.5_f32 }, pool: pool)
-      c_str = Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n_rows) { |i| i.even? ? "k-#{i}" : "long-out-of-line-string-key-#{i}" }, pool: pool)
-      c_null = Querious::Columnar::Int64Array.from_nullable(Array(Int64?).new(n_rows) { |i| (i % 3 == 0) ? nil : i.to_i64 }, pool: pool)
+      c_i64 = Arrow::Int64Array.from_values(Array(Int64).new(n_rows) { |i| i.to_i64 * 11_i64 }, pool: pool)
+      c_u64 = Arrow::UInt64Array.from_values(Array(UInt64).new(n_rows) { |i| i.to_u64 * 13_u64 }, pool: pool)
+      c_i32 = Arrow::Int32Array.from_values(Array(Int32).new(n_rows) { |i| i.to_i32 - 10 }, pool: pool)
+      c_u32 = Arrow::UInt32Array.from_values(Array(UInt32).new(n_rows) { |i| i.to_u32 + 100_u32 }, pool: pool)
+      c_f64 = Arrow::Float64Array.from_values(Array(Float64).new(n_rows) { |i| i.to_f64 * 0.25 }, pool: pool)
+      c_f32 = Arrow::Float32Array.from_values(Array(Float32).new(n_rows) { |i| i.to_f32 * 0.5_f32 }, pool: pool)
+      c_str = Arrow::Utf8ViewArray.from_values(Array(String).new(n_rows) { |i| i.even? ? "k-#{i}" : "long-out-of-line-string-key-#{i}" }, pool: pool)
+      c_null = Arrow::Int64Array.from_nullable(Array(Int64?).new(n_rows) { |i| (i % 3 == 0) ? nil : i.to_i64 }, pool: pool)
 
       begin
         [c_i64, c_u64, c_i32, c_u32, c_f64, c_f32, c_str, c_null].each do |col|
@@ -330,26 +330,26 @@ describe Querious::Bloom do
       session.physical_optimizer.add_rule(rule)
 
       # Fact table: 20 batches x 1,000 rows = 20,000 rows (keys 0..19_999)
-      fact_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+      fact_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
       ])
-      fact_batches = Array(Querious::Columnar::RecordBatch).new(20) do |b|
+      fact_batches = Array(Arrow::RecordBatch).new(20) do |b|
         base = b.to_i64 * 1_000_i64
-        ids = Querious::Columnar::Int64Array.from_values(Array(Int64).new(1_000) { |i| base + i }, pool: pool)
-        vals = Querious::Columnar::Int64Array.from_values(Array(Int64).new(1_000) { |i| (base + i) * 10_i64 }, pool: pool)
-        Querious::Columnar::RecordBatch.new(fact_schema, [ids.as(Querious::Columnar::ColumnArray), vals.as(Querious::Columnar::ColumnArray)])
+        ids = Arrow::Int64Array.from_values(Array(Int64).new(1_000) { |i| base + i }, pool: pool)
+        vals = Arrow::Int64Array.from_values(Array(Int64).new(1_000) { |i| (base + i) * 10_i64 }, pool: pool)
+        Arrow::RecordBatch.new(fact_schema, [ids.as(Arrow::ColumnArray), vals.as(Arrow::ColumnArray)])
       end
       fact_tbl = session.register_batches("facts", fact_schema, fact_batches)
 
       # Dim table: only 50 selective keys in [500, 549]
-      dim_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("dim_id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("tag", Querious::Columnar::DataType.utf8_view, nullable: false),
+      dim_schema = Arrow::Schema.new([
+        Arrow::Field.new("dim_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: false),
       ])
-      dim_ids = Querious::Columnar::Int64Array.from_values((500_i64...550_i64).to_a, pool: pool)
-      dim_tags = Querious::Columnar::Utf8ViewArray.from_values((500...550).map { |i| "tag-#{i}" }, pool: pool)
-      dim_batch = Querious::Columnar::RecordBatch.new(dim_schema, [dim_ids.as(Querious::Columnar::ColumnArray), dim_tags.as(Querious::Columnar::ColumnArray)])
+      dim_ids = Arrow::Int64Array.from_values((500_i64...550_i64).to_a, pool: pool)
+      dim_tags = Arrow::Utf8ViewArray.from_values((500...550).map { |i| "tag-#{i}" }, pool: pool)
+      dim_batch = Arrow::RecordBatch.new(dim_schema, [dim_ids.as(Arrow::ColumnArray), dim_tags.as(Arrow::ColumnArray)])
       dim_tbl = session.register_batches("dims", dim_schema, [dim_batch])
 
       begin
@@ -397,23 +397,23 @@ describe Querious::Bloom do
       rule = Querious::Bloom::BloomPushdownRule.new(fpp: 0.01)
       session.physical_optimizer.add_rule(rule)
 
-      left_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      left_schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
-      left_batches = Array(Querious::Columnar::RecordBatch).new(10) do |b|
-        ks = Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(500) { |i| "user-key-#{b * 500 + i}" }, pool: pool)
-        vs = Querious::Columnar::Int64Array.from_values(Array(Int64).new(500) { |i| (b * 500 + i).to_i64 }, pool: pool)
-        Querious::Columnar::RecordBatch.new(left_schema, [ks.as(Querious::Columnar::ColumnArray), vs.as(Querious::Columnar::ColumnArray)])
+      left_batches = Array(Arrow::RecordBatch).new(10) do |b|
+        ks = Arrow::Utf8ViewArray.from_values(Array(String).new(500) { |i| "user-key-#{b * 500 + i}" }, pool: pool)
+        vs = Arrow::Int64Array.from_values(Array(Int64).new(500) { |i| (b * 500 + i).to_i64 }, pool: pool)
+        Arrow::RecordBatch.new(left_schema, [ks.as(Arrow::ColumnArray), vs.as(Arrow::ColumnArray)])
       end
       left_tbl = session.register_batches("users", left_schema, left_batches)
 
-      right_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("vip_k", Querious::Columnar::DataType.utf8_view, nullable: false),
+      right_schema = Arrow::Schema.new([
+        Arrow::Field.new("vip_k", Arrow::DataType.utf8_view, nullable: false),
       ])
       vip_keys = ["user-key-10", "user-key-1234", "user-key-4999"]
-      rk = Querious::Columnar::Utf8ViewArray.from_values(vip_keys, pool: pool)
-      right_tbl = session.register_batches("vips", right_schema, [Querious::Columnar::RecordBatch.new(right_schema, [rk.as(Querious::Columnar::ColumnArray)])])
+      rk = Arrow::Utf8ViewArray.from_values(vip_keys, pool: pool)
+      right_tbl = session.register_batches("vips", right_schema, [Arrow::RecordBatch.new(right_schema, [rk.as(Arrow::ColumnArray)])])
 
       begin
         # Build explicit LeftSemi logical plan (same as SQL IN subquery)
@@ -451,13 +451,13 @@ describe Querious::Bloom do
       rule = Querious::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 100_i64)
       session.physical_optimizer.add_rule(rule)
 
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
       ])
-      left_col = Querious::Columnar::Int64Array.from_values((0_i64...500_i64).to_a, pool: pool)
-      right_col = Querious::Columnar::Int64Array.from_values((250_i64...450_i64).to_a, pool: pool) # 200 rows > 100 limit
-      t1 = session.register_batches("a", schema, [Querious::Columnar::RecordBatch.new(schema, [left_col.as(Querious::Columnar::ColumnArray)])])
-      t2 = session.register_batches("b", schema, [Querious::Columnar::RecordBatch.new(schema, [right_col.as(Querious::Columnar::ColumnArray)])])
+      left_col = Arrow::Int64Array.from_values((0_i64...500_i64).to_a, pool: pool)
+      right_col = Arrow::Int64Array.from_values((250_i64...450_i64).to_a, pool: pool) # 200 rows > 100 limit
+      t1 = session.register_batches("a", schema, [Arrow::RecordBatch.new(schema, [left_col.as(Arrow::ColumnArray)])])
+      t2 = session.register_batches("b", schema, [Arrow::RecordBatch.new(schema, [right_col.as(Arrow::ColumnArray)])])
 
       begin
         batches = session.collect(session.sql("SELECT a.id FROM a INNER JOIN b ON a.id = b.id ORDER BY a.id"))
@@ -484,17 +484,17 @@ describe Querious::Bloom do
       rule = Querious::Bloom::BloomPushdownRule.new(fpp: 0.01)
       session.physical_optimizer.add_rule(rule)
 
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
       ])
-      probe_batches = Array(Querious::Columnar::RecordBatch).new(8) do |b|
-        col = Querious::Columnar::Int64Array.from_values(Array(Int64).new(200) { |i| (b * 200 + i).to_i64 }, pool: pool)
-        Querious::Columnar::RecordBatch.new(schema, [col.as(Querious::Columnar::ColumnArray)])
+      probe_batches = Array(Arrow::RecordBatch).new(8) do |b|
+        col = Arrow::Int64Array.from_values(Array(Int64).new(200) { |i| (b * 200 + i).to_i64 }, pool: pool)
+        Arrow::RecordBatch.new(schema, [col.as(Arrow::ColumnArray)])
       end
-      build_col = Querious::Columnar::Int64Array.from_values([] of Int64, pool: pool)
+      build_col = Arrow::Int64Array.from_values([] of Int64, pool: pool)
 
       t_probe = session.register_batches("probe_t", schema, probe_batches)
-      t_build = session.register_batches("build_t", schema, [Querious::Columnar::RecordBatch.new(schema, [build_col.as(Querious::Columnar::ColumnArray)])])
+      t_build = session.register_batches("build_t", schema, [Arrow::RecordBatch.new(schema, [build_col.as(Arrow::ColumnArray)])])
 
       begin
         batches = session.collect(session.sql("SELECT probe_t.id FROM probe_t INNER JOIN build_t ON probe_t.id = build_t.id"))
@@ -523,11 +523,11 @@ describe Querious::Bloom do
       env = Querious::RuntimeEnv.new(memory_pool: pool)
       session = Querious::Session.new(runtime_env: env)
 
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: true),
-        Querious::Columnar::Field.new("status", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("ts", Arrow::DataType.int64, nullable: true),
+        Arrow::Field.new("status", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       # Build 10 batches of 500 rows each = 5,000 rows:
@@ -535,26 +535,26 @@ describe Querious::Bloom do
       # - ts: nil in batch 9 only, otherwise id * 100
       # - status: "ok" for 98%, "error" only in batches 2 and 7 (every 50th row)
       # - trace_id: unique "trace-<id>"
-      batches = Array(Querious::Columnar::RecordBatch).new(10) do |b|
+      batches = Array(Arrow::RecordBatch).new(10) do |b|
         base = b.to_i64 * 500_i64
-        ids = Querious::Columnar::Int64Array.from_values(Array(Int64).new(500) { |i| base + i }, pool: pool)
+        ids = Arrow::Int64Array.from_values(Array(Int64).new(500) { |i| base + i }, pool: pool)
         ts_vals = Array(Int64?).new(500) { |i| b == 9 ? nil : (base + i) * 100_i64 }
-        tss = Querious::Columnar::Int64Array.from_nullable(ts_vals, pool: pool)
-        statuses = Querious::Columnar::Utf8ViewArray.from_values(
+        tss = Arrow::Int64Array.from_nullable(ts_vals, pool: pool)
+        statuses = Arrow::Utf8ViewArray.from_values(
           Array(String).new(500) { |i| ((b == 2 || b == 7) && (i % 50 == 0)) ? "error" : "ok" },
           pool: pool,
         )
-        traces = Querious::Columnar::Utf8ViewArray.from_values(
+        traces = Arrow::Utf8ViewArray.from_values(
           Array(String).new(500) { |i| "trace-#{base + i}" },
           pool: pool,
         )
-        Querious::Columnar::RecordBatch.new(
+        Arrow::RecordBatch.new(
           schema,
           [
-            ids.as(Querious::Columnar::ColumnArray),
-            tss.as(Querious::Columnar::ColumnArray),
-            statuses.as(Querious::Columnar::ColumnArray),
-            traces.as(Querious::Columnar::ColumnArray),
+            ids.as(Arrow::ColumnArray),
+            tss.as(Arrow::ColumnArray),
+            statuses.as(Arrow::ColumnArray),
+            traces.as(Arrow::ColumnArray),
           ],
         )
       end
@@ -650,25 +650,25 @@ describe Querious::Bloom do
       env = Querious::RuntimeEnv.new(memory_pool: pool)
       session = Querious::Session.new(runtime_env: env)
 
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("flag", Querious::Columnar::DataType.boolean, nullable: false),
-        Querious::Columnar::Field.new("note", Querious::Columnar::DataType.utf8_view, nullable: true),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("flag", Arrow::DataType.boolean, nullable: false),
+        Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: true),
       ])
 
-      batches = Array(Querious::Columnar::RecordBatch).new(6) do |b|
-        ks = Querious::Columnar::Int64Array.from_values(Array(Int64).new(100) { |i| (b * 100 + i).to_i64 }, pool: pool)
-        flags = Querious::Columnar::BooleanArray.from_values(Array(Bool).new(100) { |i| b != 4 || i >= 10 }, pool: pool)
-        notes = Querious::Columnar::Utf8ViewArray.from_nullable(
+      batches = Array(Arrow::RecordBatch).new(6) do |b|
+        ks = Arrow::Int64Array.from_values(Array(Int64).new(100) { |i| (b * 100 + i).to_i64 }, pool: pool)
+        flags = Arrow::BooleanArray.from_values(Array(Bool).new(100) { |i| b != 4 || i >= 10 }, pool: pool)
+        notes = Arrow::Utf8ViewArray.from_nullable(
           Array(String?).new(100) { |i| b == 1 ? "present-#{i}" : nil },
           pool: pool,
         )
-        Querious::Columnar::RecordBatch.new(
+        Arrow::RecordBatch.new(
           schema,
           [
-            ks.as(Querious::Columnar::ColumnArray),
-            flags.as(Querious::Columnar::ColumnArray),
-            notes.as(Querious::Columnar::ColumnArray),
+            ks.as(Arrow::ColumnArray),
+            flags.as(Arrow::ColumnArray),
+            notes.as(Arrow::ColumnArray),
           ],
         )
       end
@@ -728,23 +728,23 @@ describe Querious::Bloom do
       rule = Querious::Bloom::BloomPushdownRule.new(fpp: 0.01)
       session.physical_optimizer.add_rule(rule)
 
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k1", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("k2", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("k1", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("k2", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
 
-      left_batches = Array(Querious::Columnar::RecordBatch).new(5) do |b|
-        k1s = Querious::Columnar::Int64Array.from_values(Array(Int64).new(400) { |i| (b * 400 + i).to_i64 }, pool: pool)
-        k2s = Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(400) { |i| "grp-#{(b * 400 + i) % 10}" }, pool: pool)
-        vs = Querious::Columnar::Int64Array.from_values(Array(Int64).new(400) { |i| (i * 2).to_i64 }, pool: pool)
-        Querious::Columnar::RecordBatch.new(schema, [k1s.as(Querious::Columnar::ColumnArray), k2s.as(Querious::Columnar::ColumnArray), vs.as(Querious::Columnar::ColumnArray)])
+      left_batches = Array(Arrow::RecordBatch).new(5) do |b|
+        k1s = Arrow::Int64Array.from_values(Array(Int64).new(400) { |i| (b * 400 + i).to_i64 }, pool: pool)
+        k2s = Arrow::Utf8ViewArray.from_values(Array(String).new(400) { |i| "grp-#{(b * 400 + i) % 10}" }, pool: pool)
+        vs = Arrow::Int64Array.from_values(Array(Int64).new(400) { |i| (i * 2).to_i64 }, pool: pool)
+        Arrow::RecordBatch.new(schema, [k1s.as(Arrow::ColumnArray), k2s.as(Arrow::ColumnArray), vs.as(Arrow::ColumnArray)])
       end
 
-      rk1 = Querious::Columnar::Int64Array.from_values([10_i64, 512_i64, 1995_i64], pool: pool)
-      rk2 = Querious::Columnar::Utf8ViewArray.from_values(["grp-0", "grp-2", "grp-5"], pool: pool)
-      rv = Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool)
-      right_batch = Querious::Columnar::RecordBatch.new(schema, [rk1.as(Querious::Columnar::ColumnArray), rk2.as(Querious::Columnar::ColumnArray), rv.as(Querious::Columnar::ColumnArray)])
+      rk1 = Arrow::Int64Array.from_values([10_i64, 512_i64, 1995_i64], pool: pool)
+      rk2 = Arrow::Utf8ViewArray.from_values(["grp-0", "grp-2", "grp-5"], pool: pool)
+      rv = Arrow::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool)
+      right_batch = Arrow::RecordBatch.new(schema, [rk1.as(Arrow::ColumnArray), rk2.as(Arrow::ColumnArray), rv.as(Arrow::ColumnArray)])
 
       tl = session.register_batches("big_c", schema, left_batches)
       tr = session.register_batches("small_c", schema, [right_batch])
@@ -785,22 +785,22 @@ describe Querious::Bloom do
       session.physical_optimizer.add_rule(rule)
 
       # 1. Int32 join pushdown
-      s32 = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int32, nullable: false),
+      s32 = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int32, nullable: false),
       ])
-      l32 = Querious::Columnar::Int32Array.from_values(Array(Int32).new(1000) { |i| i.to_i32 }, pool: pool)
-      r32 = Querious::Columnar::Int32Array.from_values([10_i32, 500_i32, 999_i32], pool: pool)
-      tl32 = session.register_batches("l32", s32, [Querious::Columnar::RecordBatch.new(s32, [l32.as(Querious::Columnar::ColumnArray)])])
-      tr32 = session.register_batches("r32", s32, [Querious::Columnar::RecordBatch.new(s32, [r32.as(Querious::Columnar::ColumnArray)])])
+      l32 = Arrow::Int32Array.from_values(Array(Int32).new(1000) { |i| i.to_i32 }, pool: pool)
+      r32 = Arrow::Int32Array.from_values([10_i32, 500_i32, 999_i32], pool: pool)
+      tl32 = session.register_batches("l32", s32, [Arrow::RecordBatch.new(s32, [l32.as(Arrow::ColumnArray)])])
+      tr32 = session.register_batches("r32", s32, [Arrow::RecordBatch.new(s32, [r32.as(Arrow::ColumnArray)])])
 
       # 2. Dense Int64 join matching > 4096 rows in a single batch (exercises Phase 2 spill buffer)
-      s64 = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
+      s64 = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
       ])
-      l64 = Querious::Columnar::Int64Array.from_values(Array(Int64).new(10_000) { |i| (i % 100).to_i64 }, pool: pool)
-      r64 = Querious::Columnar::Int64Array.from_values(Array(Int64).new(60) { |i| i.to_i64 }, pool: pool)
-      tl64 = session.register_batches("l64", s64, [Querious::Columnar::RecordBatch.new(s64, [l64.as(Querious::Columnar::ColumnArray)])])
-      tr64 = session.register_batches("r64", s64, [Querious::Columnar::RecordBatch.new(s64, [r64.as(Querious::Columnar::ColumnArray)])])
+      l64 = Arrow::Int64Array.from_values(Array(Int64).new(10_000) { |i| (i % 100).to_i64 }, pool: pool)
+      r64 = Arrow::Int64Array.from_values(Array(Int64).new(60) { |i| i.to_i64 }, pool: pool)
+      tl64 = session.register_batches("l64", s64, [Arrow::RecordBatch.new(s64, [l64.as(Arrow::ColumnArray)])])
+      tr64 = session.register_batches("r64", s64, [Arrow::RecordBatch.new(s64, [r64.as(Arrow::ColumnArray)])])
 
       begin
         res32 = session.collect(session.sql("SELECT COUNT(*) FROM l32 INNER JOIN r32 ON l32.k = r32.k"))

@@ -1,4 +1,5 @@
-require "querious-columnar"
+require "sync"
+require "querious-common"
 require "querious-engine"
 require "./sbbf"
 require "./min_max_filter"
@@ -14,7 +15,7 @@ module Querious
       getter max_build_rows : Int64
       getter key_count : Int32
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @done_channel : Channel(Nil)? = nil
       @ready_flag = Atomic(Bool).new(false)
       @active_context_id : UInt64? = nil
@@ -234,7 +235,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -309,14 +310,14 @@ module Querious
           @mm = @single_key_idx >= 0 ? MinMaxFilter.new : nil
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @inner.schema
         end
 
         def next_message : StreamMessage
           msg = @inner.next_message
           case msg
-          when Columnar::RecordBatch
+          when Arrow::RecordBatch
             if !@bypassed && !msg.empty?
               rc = msg.row_count.to_i64
               @rows += rc
@@ -327,7 +328,7 @@ module Querious
               elsif bf = @bf
                 if @single_key_idx >= 0
                   col = msg[@single_key_idx]
-                  if col.is_a?(Columnar::Int64Array) && col.null_count == 0 && msg.selection.nil?
+                  if col.is_a?(Arrow::Int64Array) && col.null_count == 0 && msg.selection.nil?
                     ingest_i64_fast(col, bf, @mm)
                     @non_null_rows += rc
                   else
@@ -353,7 +354,7 @@ module Querious
 
         # Fused single-pass zero-allocation Int64 build updating SBBF + MinMax together.
         private def ingest_i64_fast(
-          col : Columnar::Int64Array,
+          col : Arrow::Int64Array,
           bf : SplitBlockBloomFilter,
           mm : MinMaxFilter?,
         ) : Nil
@@ -406,7 +407,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -473,7 +474,7 @@ module Querious
           @single_key_idx = @key_indices.size == 1 ? @key_indices[0] : -1
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @inner.schema
         end
 
@@ -491,7 +492,7 @@ module Querious
             @context.check_cancelled!
             msg = @inner.next_message
             case msg
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               in_rows = msg.row_count.to_i64
               if in_rows == 0_i64
                 msg.release
@@ -529,7 +530,7 @@ module Querious
                 sel_vec = sel.not_nil!
                 out_rows = matched.to_i64
                 out_batch = begin
-                  Columnar::RecordBatch.new(
+                  Arrow::RecordBatch.new(
                     msg.schema,
                     msg.columns.map(&.retain),
                     msg.physical_row_count,
@@ -557,11 +558,11 @@ module Querious
         end
 
         private def probe_batch_selection(
-          batch : Columnar::RecordBatch,
+          batch : Arrow::RecordBatch,
           bf : SplitBlockBloomFilter,
           mm : MinMaxFilter?,
-          pool : Columnar::MemoryPool,
-        ) : {Int32, Columnar::SelectionVector?}
+          pool : Arrow::MemoryPool,
+        ) : {Int32, Arrow::SelectionVector?}
           if @single_key_idx >= 0
             col = batch[@single_key_idx]
             if mm && !mm.empty?
@@ -582,11 +583,11 @@ module Querious
         # MemoryPool allocations (zero allocations when 0% or 100% match, exact-sized
         # SelectionVector when <= 4096 rows match).
         private def probe_i64_dense_fast(
-          col : Columnar::Int64Array,
+          col : Arrow::Int64Array,
           bf : SplitBlockBloomFilter,
           mm : MinMaxFilter,
-          pool : Columnar::MemoryPool,
-        ) : {Int32, Columnar::SelectionVector?}
+          pool : Arrow::MemoryPool,
+        ) : {Int32, Arrow::SelectionVector?}
           len = col.length
           ptr = col.values_ptr
           lo = mm.min_i64
@@ -610,10 +611,10 @@ module Querious
             r += 1
           end
 
-          heap_buf : Columnar::AlignedBuffer? = nil
+          heap_buf : Arrow::AlignedBuffer? = nil
           if r < len
             # Phase 2: spill once to exact worst-case pool buffer (+1 slot for branchless store)
-            new_buf = Columnar::AlignedBuffer.allocate((len + 1) * sizeof(UInt32), pool: pool, zero: false)
+            new_buf = Arrow::AlignedBuffer.allocate((len + 1) * sizeof(UInt32), pool: pool, zero: false)
             heap_ptr = new_buf.as_ptr(UInt32)
             Intrinsics.memcpy(heap_ptr.as(Void*), out_ptr.as(Void*), (count * sizeof(UInt32)).to_u64, false)
             heap_buf = new_buf
@@ -633,36 +634,36 @@ module Querious
             heap_buf.try(&.release)
             return {len, nil}
           elsif hb = heap_buf
-            return {count, Columnar::SelectionVector.new(hb, count)}
+            return {count, Arrow::SelectionVector.new(hb, count)}
           else
-            exact_buf = Columnar::AlignedBuffer.allocate(count * sizeof(UInt32), pool: pool, zero: false)
+            exact_buf = Arrow::AlignedBuffer.allocate(count * sizeof(UInt32), pool: pool, zero: false)
             Intrinsics.memcpy(exact_buf.as_ptr(UInt32).as(Void*), stack_buf.to_unsafe.as(Void*), (count * sizeof(UInt32)).to_u64, false)
-            return {count, Columnar::SelectionVector.new(exact_buf, count)}
+            return {count, Arrow::SelectionVector.new(exact_buf, count)}
           end
         end
 
         # Combined Min/Max range check + SBBF probe in a single tight vectorized
         # pass with zero String allocations.
         private def probe_single_with_minmax(
-          col : Columnar::ColumnArray,
-          selection : Columnar::SelectionVector?,
+          col : Arrow::ColumnArray,
+          selection : Arrow::SelectionVector?,
           bf : SplitBlockBloomFilter,
           mm : MinMaxFilter,
-          pool : Columnar::MemoryPool,
-        ) : {Int32, Columnar::SelectionVector?}
+          pool : Arrow::MemoryPool,
+        ) : {Int32, Arrow::SelectionVector?}
           has_nulls = col.null_count > 0
 
-          if col.is_a?(Columnar::Int64Array) && !has_nulls && selection.nil?
+          if col.is_a?(Arrow::Int64Array) && !has_nulls && selection.nil?
             return probe_i64_dense_fast(col, bf, mm, pool)
           end
 
           n = selection ? selection.length : col.length
-          buf = Columnar::AlignedBuffer.allocate(n * sizeof(UInt32), pool: pool, zero: false)
+          buf = Arrow::AlignedBuffer.allocate(n * sizeof(UInt32), pool: pool, zero: false)
           out_ptr = buf.as_ptr(UInt32)
           count = 0
 
           case col
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             lo = mm.min_i64
             hi = mm.max_i64
             range = (hi &- lo).to_u64!
@@ -676,7 +677,7 @@ module Querious
                 count += 1
               end
             end
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             lo = mm.min_i64
             hi = mm.max_i64
             ptr = col.values_ptr
@@ -690,7 +691,7 @@ module Querious
                 count += 1
               end
             end
-          when Columnar::Float64Array
+          when Arrow::Float64Array
             lo = mm.min_f64
             hi = mm.max_f64
             ptr = col.values_ptr
@@ -703,7 +704,7 @@ module Querious
                 count += 1
               end
             end
-          when Columnar::Utf8ViewArray
+          when Arrow::Utf8ViewArray
             each_row(col.length, selection) do |r|
               next if has_nulls && col.null?(r)
               raw = col.raw_bytes(r)
@@ -726,12 +727,12 @@ module Querious
             buf.release
             {n, nil}
           else
-            {count, Columnar::SelectionVector.new(buf, count)}
+            {count, Arrow::SelectionVector.new(buf, count)}
           end
         end
 
         @[AlwaysInline]
-        private def each_row(length : Int32, selection : Columnar::SelectionVector?, &)
+        private def each_row(length : Int32, selection : Arrow::SelectionVector?, &)
           if sel = selection
             sel_ptr = sel.indices_ptr
             sel.length.times { |i| yield sel_ptr[i].to_i32 }
