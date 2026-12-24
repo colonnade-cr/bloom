@@ -25,14 +25,23 @@ module Querious
         String
       end
 
+      # Active value domain inferred from observed non-null values.
       getter kind : Kind = Kind::Unset
+      # Total number of non-null values ingested into this filter.
       getter count : Int64 = 0_i64
+      # Total number of null values recorded via `#update_null` or `#update_column`.
       getter null_count : Int64 = 0_i64
+      # Minimum observed `Int64` value (`Int64::MAX` while empty).
       getter min_i64 : Int64 = Int64::MAX
+      # Maximum observed `Int64` value (`Int64::MIN` while empty).
       getter max_i64 : Int64 = Int64::MIN
+      # Minimum observed `Float64` value (`Float64::INFINITY` while empty).
       getter min_f64 : Float64 = Float64::INFINITY
+      # Maximum observed `Float64` value (`-Float64::INFINITY` while empty).
       getter max_f64 : Float64 = -Float64::INFINITY
+      # Minimum observed `String` value, or `nil` while empty.
       getter min_str : String? = nil
+      # Maximum observed `String` value, or `nil` while empty.
       getter max_str : String? = nil
 
       # Returns `true` if no non-null values have been observed yet.
@@ -64,21 +73,25 @@ module Querious
         @count += count
       end
 
+      # Updates integer bounds with `Int32` value `v` widened to `Int64`.
       @[AlwaysInline]
       def update(v : Int32) : Nil
         update(v.to_i64)
       end
 
+      # Updates integer bounds with `Int16` value `v` widened to `Int64`.
       @[AlwaysInline]
       def update(v : Int16) : Nil
         update(v.to_i64)
       end
 
+      # Updates integer bounds with `Int8` value `v` widened to `Int64`.
       @[AlwaysInline]
       def update(v : Int8) : Nil
         update(v.to_i64)
       end
 
+      # Updates floating-point bounds with `v`, ignoring `NaN` values.
       @[AlwaysInline]
       def update(v : Float64) : Nil
         return if v.nan?
@@ -88,11 +101,13 @@ module Querious
         @count += 1_i64
       end
 
+      # Updates floating-point bounds with `Float32` value `v` widened to `Float64`.
       @[AlwaysInline]
       def update(v : Float32) : Nil
         update(v.to_f64)
       end
 
+      # Updates lexicographical string bounds with `v`.
       def update(v : String) : Nil
         @kind = Kind::String if @kind.unset?
         if (lo = @min_str).nil? || v < lo
@@ -104,6 +119,8 @@ module Querious
         @count += 1_i64
       end
 
+      # Updates lexicographical string bounds from raw UTF-8 `Bytes`, only
+      # allocating a `String` when a new minimum or maximum is observed.
       def update_bytes_as_string(raw : Bytes) : Nil
         @kind = Kind::String if @kind.unset?
         if (lo = @min_str).nil? || compare_bytes(raw, lo.to_slice) < 0
@@ -193,11 +210,15 @@ module Querious
         v >= @min_i64 && v <= @max_i64
       end
 
+      # Returns `true` if `Int32` value `v` falls within `[min_i64, max_i64]`
+      # (or if the filter is typed for another domain).
       @[AlwaysInline]
       def might_contain?(v : Int32) : Bool
         might_contain?(v.to_i64)
       end
 
+      # Returns `true` if `Float64` value `v` is non-`NaN` and falls within
+      # `[min_f64, max_f64]` (or if the filter is typed for another domain).
       @[AlwaysInline]
       def might_contain?(v : Float64) : Bool
         return false if @count == 0_i64 || v.nan?
@@ -205,11 +226,14 @@ module Querious
         v >= @min_f64 && v <= @max_f64
       end
 
+      # Returns `true` if `Float32` value `v` falls within `[min_f64, max_f64]`.
       @[AlwaysInline]
       def might_contain?(v : Float32) : Bool
         might_contain?(v.to_f64)
       end
 
+      # Returns `true` if `String` value `v` falls within `[min_str, max_str]`
+      # (or if the filter is typed for another domain).
       def might_contain?(v : String) : Bool
         return false if @count == 0_i64
         return true unless @kind.string?
@@ -237,19 +261,21 @@ module Querious
         true
       end
 
-      # Range overlap checks for whole-batch / zone-map pruning.
+      # Returns `true` if the `Int64` range `[lo, hi]` overlaps `[min_i64, max_i64]`.
       def overlaps_i64?(lo : Int64, hi : Int64) : Bool
         return false if @count == 0_i64
         return true unless @kind.int64?
         !(hi < @min_i64 || lo > @max_i64)
       end
 
+      # Returns `true` if the `Float64` range `[lo, hi]` overlaps `[min_f64, max_f64]`.
       def overlaps_f64?(lo : Float64, hi : Float64) : Bool
         return false if @count == 0_i64
         return true unless @kind.float64?
         !(hi < @min_f64 || lo > @max_f64)
       end
 
+      # Returns `true` if the `String` range `[lo, hi]` overlaps `[min_str, max_str]`.
       def overlaps_str?(lo : String, hi : String) : Bool
         return false if @count == 0_i64
         return true unless @kind.string?

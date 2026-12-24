@@ -22,6 +22,7 @@ module Querious
   # bf.might_contain?(42_i64) # => true
   # ```
   module Bloom
+    # Current semantic version of the `querious-bloom` shard.
     VERSION = "0.1.0"
   end
 end

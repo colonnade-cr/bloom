@@ -9,10 +9,23 @@ module Querious
     # Thread-safe shared runtime filter state transferred from
     # `BloomFilterBuildExec` (wrapping a join's build side) to
     # `BloomFilterProbeExec` (inserted above the join's probe scan).
+    #
+    # ```
+    # state = Querious::Bloom::DynamicFilterState.new(
+    #   expected_ndv: 10_000_i64,
+    #   fpp: 0.01,
+    #   max_build_rows: 1_000_000_i64,
+    # )
+    # state.ready? # => false
+    # ```
     class DynamicFilterState
+      # Estimated number of distinct build-side join keys used to size the SBBF.
       getter expected_ndv : Int64
+      # Target false-positive probability for the constructed `SplitBlockBloomFilter`.
       getter fpp : Float64
+      # Maximum build-side row count before dynamic filtering automatically bypasses.
       getter max_build_rows : Int64
+      # Number of join key columns hashed into the dynamic filter.
       getter key_count : Int32
 
       @mutex = Sync::Mutex.new
@@ -34,6 +47,9 @@ module Querious
       @batches_in = Atomic(Int64).new(0_i64)
       @batches_pruned = Atomic(Int64).new(0_i64)
 
+      # Creates a new `DynamicFilterState` configured with `expected_ndv`,
+      # false-positive probability `fpp`, bypass threshold `max_build_rows`,
+      # and join key arity `key_count`.
       def initialize(
         @expected_ndv : Int64 = 16_384_i64,
         @fpp : Float64 = 0.01,
@@ -90,11 +106,15 @@ module Querious
         @mutex.synchronize { @empty_build }
       end
 
+      # Returns the merged `SplitBlockBloomFilter` once ready, or `nil` if
+      # not yet built or bypassed.
       def bloom_filter : SplitBlockBloomFilter?
         return @bloom_filter if @ready_flag.get(:acquire)
         @mutex.synchronize { @bloom_filter }
       end
 
+      # Returns the merged single-key `MinMaxFilter` once ready, or `nil` if
+      # not yet built, multi-key, or bypassed.
       def min_max_filter : MinMaxFilter?
         return @min_max_filter if @ready_flag.get(:acquire)
         @mutex.synchronize { @min_max_filter }
@@ -219,6 +239,7 @@ module Querious
         cancellation.check!
       end
 
+      # Records atomic telemetry for a processed probe batch.
       @[AlwaysInline]
       def record_probe_batch(rows_in : Int64, rows_out : Int64, pruned_batch : Bool) : Nil
         @batches_in.add(1_i64)
@@ -232,11 +253,20 @@ module Querious
     # Populates a `SplitBlockBloomFilter` (+ `MinMaxFilter` for single keys) as
     # build batches stream past, automatically bypassing if row count exceeds
     # `state.max_build_rows`.
+    #
+    # ```
+    # state = Querious::Bloom::DynamicFilterState.new
+    # build_exec = Querious::Bloom::BloomFilterBuildExec.new(build_plan, [0], state)
+    # ```
     class BloomFilterBuildExec < ExecutionPlan
+      # Wrapped build-side child execution plan.
       getter input : ExecutionPlan
+      # Column indices in `#schema` representing the join build keys.
       getter key_indices : Array(Int32)
+      # Shared `DynamicFilterState` published to the paired `BloomFilterProbeExec`.
       getter state : DynamicFilterState
 
+      # Wraps `input` to populate `state` from columns at `key_indices`.
       def initialize(
         @input : ExecutionPlan,
         @key_indices : Array(Int32),
@@ -244,38 +274,47 @@ module Querious
       )
       end
 
+      # Returns the output schema inherited from `#input`.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the output partitioning inherited from `#input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
 
+      # Returns the output sort ordering inherited from `#input`.
       def output_ordering : Array(Physical::PhysicalSortExpr)?
         @input.output_ordering
       end
 
+      # Returns table statistics inherited from `#input`.
       def statistics : TableStatistics?
         @input.statistics
       end
 
+      # Returns the estimated row count inherited from `#input`.
       def estimated_row_count : Int64?
         @input.estimated_row_count
       end
 
+      # Returns `[input]` as the single child execution plan.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Returns a new `BloomFilterBuildExec` wrapping `children[0]` with the same keys and state.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         BloomFilterBuildExec.new(children[0], @key_indices, @state)
       end
 
+      # Executes `partition` of `#input`, passively populating `#state` as batches stream through.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         @state.register_build_start(context.object_id, @input.output_partitions)
         est_ndv = Math.max(
@@ -286,6 +325,7 @@ module Querious
         BuildStream.new(upstream, @key_indices, @state, est_ndv)
       end
 
+      # Writes a human-readable EXPLAIN representation of this operator and its child to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         names = @key_indices.map { |i| "#{schema[i].name}@#{i}" }
         write_line(
@@ -404,11 +444,19 @@ module Querious
     # Waits for the paired `BloomFilterBuildExec` completion latch, then filters
     # probe batches early via `MinMaxFilter` + `SplitBlockBloomFilter` with
     # zero-copy `SelectionVector` attachment and whole-batch pruning.
+    #
+    # ```
+    # probe_exec = Querious::Bloom::BloomFilterProbeExec.new(probe_plan, [0], state)
+    # ```
     class BloomFilterProbeExec < ExecutionPlan
+      # Wrapped probe-side child execution plan.
       getter input : ExecutionPlan
+      # Column indices in `#schema` representing the join probe keys.
       getter key_indices : Array(Int32)
+      # Shared `DynamicFilterState` populated by the paired `BloomFilterBuildExec`.
       getter state : DynamicFilterState
 
+      # Wraps `input` to prune probe batches using the dynamic filter in `state`.
       def initialize(
         @input : ExecutionPlan,
         @key_indices : Array(Int32),
@@ -416,43 +464,53 @@ module Querious
       )
       end
 
+      # Returns the output schema inherited from `#input`.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the output partitioning inherited from `#input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
 
+      # Returns the output sort ordering inherited from `#input`.
       def output_ordering : Array(Physical::PhysicalSortExpr)?
         @input.output_ordering
       end
 
+      # Returns table statistics inherited from `#input`.
       def statistics : TableStatistics?
         @input.statistics
       end
 
+      # Returns the estimated row count inherited from `#input`.
       def estimated_row_count : Int64?
         @input.estimated_row_count
       end
 
+      # Returns `[input]` as the single child execution plan.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Returns a new `BloomFilterProbeExec` wrapping `children[0]` with the same keys and state.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         BloomFilterProbeExec.new(children[0], @key_indices, @state)
       end
 
+      # Executes `partition` of `#input`, waiting for `#state` and filtering probe rows early.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         upstream = @input.execute(partition, context)
         ProbeStream.new(upstream, @key_indices, @state, context)
       end
 
+      # Writes a human-readable EXPLAIN representation of this operator and its child to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         names = @key_indices.map { |i| "#{schema[i].name}@#{i}" }
         write_line(io, indent, "BloomFilterProbeExec: keys=[#{names.join(", ")}]")
@@ -767,9 +825,13 @@ module Querious
     class BloomPushdownRule
       include Querious::PhysicalOptimizerRule
 
+      # Target false-positive probability for injected Bloom filters.
       getter fpp : Float64
+      # Build-side row threshold above which injected dynamic filters bypass.
       getter max_build_rows : Int64
+      # Fallback expected NDV used when build-side row count statistics are unavailable.
       getter default_expected_ndv : Int64
+      # Collected `DynamicFilterState` instances created by prior `#optimize` runs.
       getter states : Array(DynamicFilterState)
 
       # Creates a join Bloom-pushdown rule with target false-positive probability

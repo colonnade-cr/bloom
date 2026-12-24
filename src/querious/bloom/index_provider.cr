@@ -12,18 +12,20 @@ module Querious
     # prune whole batches via `evaluate_batches` and optionally return exact
     # matching physical row IDs within a batch via `evaluate_rows`.
     abstract class IndexProvider
+      # Name of the indexed table column.
       abstract def column_name : String
+      # Short identifier describing the index implementation (e.g. `"bloom"`, `"zone_map"`, `"bitmap"`).
       abstract def index_kind : String
+      # Returns `true` if this index can accelerate `predicate`.
       abstract def supports_predicate?(predicate : LogicalExpr) : Bool
 
       # Evaluates `predicates` and returns candidate batch IDs that may contain
       # matching rows, or `nil` if this index cannot narrow the batch set.
       abstract def evaluate_batches(predicates : Array(LogicalExpr)) : Array(Int32)?
 
-      # Optional row-level evaluation within a single `batch_id`. Returns exact
-      # candidate physical row IDs, or `nil` if all rows in the batch must be scanned.
-      # Returns sorted exact matching physical row IDs within `batch_id`, or
-      # `nil` if no conjunct targets `#column_name`.
+      # Optional row-level evaluation within a single `batch_id`. Returns sorted
+      # exact matching physical row IDs within `batch_id`, or `nil` if all rows
+      # in the batch must be scanned.
       def evaluate_rows(batch_id : Int32, predicates : Array(LogicalExpr)) : Array(UInt32)?
         nil
       end
@@ -127,12 +129,24 @@ module Querious
     #
     # ```
     # idx = Querious::Bloom::BloomIndex.build("user_id", batches, fpp: 0.01)
+    # candidate_batches = idx.evaluate_batches([
+    #   Querious::BinaryExpr.new(
+    #     Querious::ColumnExpr.new("user_id"),
+    #     Querious::BinaryOp::Eq,
+    #     Querious::LiteralExpr.new(Querious::ScalarValue.int64(42_i64)),
+    #   ),
+    # ])
     # ```
     class BloomIndex < IndexProvider
+      # Name of the indexed column.
       getter column_name : String
+      # Target false-positive probability used when constructing per-batch filters.
       getter fpp : Float64
+      # Per-batch `SplitBlockBloomFilter` instances aligned with batch indices.
       getter filters : Array(SplitBlockBloomFilter)
+      # Total number of indexed batches.
       getter batch_count : Int32
+      # Optional Arrow column data type used to coerce predicate literals before hashing.
       getter column_type : Arrow::DataType?
 
       # Builds one `SplitBlockBloomFilter` per batch in `batches` over `column_name`.
@@ -155,6 +169,7 @@ module Querious
         new(column_name, filters, fpp, col_type)
       end
 
+      # Creates a `BloomIndex` from pre-built per-batch `filters` for `column_name`.
       def initialize(
         @column_name : String,
         @filters : Array(SplitBlockBloomFilter),
@@ -247,19 +262,32 @@ module Querious
     #
     # ```
     # idx = Querious::Bloom::ZoneMapIndex.build("timestamp", batches)
+    # candidate_batches = idx.evaluate_batches([
+    #   Querious::BinaryExpr.new(
+    #     Querious::ColumnExpr.new("timestamp"),
+    #     Querious::BinaryOp::Gte,
+    #     Querious::LiteralExpr.new(Querious::ScalarValue.int64(1_000_i64)),
+    #   ),
+    # ])
     # ```
     class ZoneMapIndex < IndexProvider
       # Per-batch min/max statistics and null count stored by `ZoneMapIndex`.
       struct ZoneEntry
+        # Min/Max bounds observed in this batch.
         getter min_max : MinMaxFilter
+        # Total logical row count of this batch.
         getter row_count : Int32
+        # Number of null values observed for the indexed column in this batch.
         getter null_count : Int64
 
+        # Creates a zone-map summary entry for one batch.
         def initialize(@min_max : MinMaxFilter, @row_count : Int32, @null_count : Int64)
         end
       end
 
+      # Name of the indexed column.
       getter column_name : String
+      # Per-batch `ZoneEntry` statistics aligned with batch indices.
       getter zones : Array(ZoneEntry)
 
       # Builds per-batch zone-map statistics for `column_name` across `batches`.
@@ -278,6 +306,7 @@ module Querious
         new(column_name, zones)
       end
 
+      # Creates a `ZoneMapIndex` from pre-computed per-batch `zones` for `column_name`.
       def initialize(@column_name : String, @zones : Array(ZoneEntry))
       end
 
@@ -428,9 +457,19 @@ module Querious
     # Compressed Roaring-style 16-bit chunked bitmap for UInt32 row postings.
     # Uses sorted `Array(UInt16)` for sparse chunks (<= 4096 entries) and dense
     # 1024 x UInt64 (8 KiB) bitset containers once cardinality exceeds 4096.
+    #
+    # ```
+    # bm = Querious::Bloom::ChunkedBitmap.new
+    # bm.add(10_u32)
+    # bm.add(42_u32)
+    # bm.cardinality # => 2
+    # bm.to_row_ids  # => [10_u32, 42_u32]
+    # ```
     class ChunkedBitmap
+      # Maximum entries stored in a sparse array container before promoting to a dense bitset.
       DENSE_THRESHOLD = 4096
-      BITSET_WORDS    = 1024 # 65536 bits = 1024 x UInt64
+      # Number of `UInt64` words in a dense 65,536-bit chunk container (`1024 * 64`).
+      BITSET_WORDS = 1024 # 65536 bits = 1024 x UInt64
 
       private abstract class Container
         abstract def add(low : UInt16) : Container
@@ -528,6 +567,8 @@ module Querious
 
       @chunks = Hash(UInt16, Container).new
 
+      # Inserts `row_id` into the bitmap, automatically promoting sparse chunks
+      # to dense bitsets when a chunk exceeds `DENSE_THRESHOLD`.
       def add(row_id : UInt32) : Nil
         hi = (row_id >> 16).to_u16
         lo = (row_id & 0xffff_u32).to_u16
@@ -541,16 +582,19 @@ module Querious
         end
       end
 
+      # Returns `true` if no row IDs have been added to this bitmap.
       def empty? : Bool
         @chunks.empty?
       end
 
+      # Returns the total number of distinct row IDs stored across all chunks.
       def cardinality : Int32
         total = 0
         @chunks.each_value { |c| total += c.cardinality }
         total
       end
 
+      # Materializes all stored row IDs in ascending sorted order.
       def to_row_ids : Array(UInt32)
         return [] of UInt32 if @chunks.empty?
         out = Array(UInt32).new(cardinality)
@@ -563,6 +607,7 @@ module Querious
         out
       end
 
+      # Computes the sorted deduplicated union of row IDs across `bitmaps`.
       def self.union(bitmaps : Array(ChunkedBitmap)) : Array(UInt32)
         return [] of UInt32 if bitmaps.empty?
         return bitmaps[0].to_row_ids if bitmaps.size == 1
@@ -575,6 +620,7 @@ module Querious
         merged.to_a.sort!
       end
 
+      # Computes the sorted intersection of two ascending `Array(UInt32)` row-ID lists.
       def self.intersect_sorted_u32(a : Array(UInt32), b : Array(UInt32)) : Array(UInt32)
         out = [] of UInt32
         i = 0
@@ -602,11 +648,21 @@ module Querious
     #
     # ```
     # idx = Querious::Bloom::BitmapIndex.build("status", batches)
+    # pred = Querious::BinaryExpr.new(
+    #   Querious::ColumnExpr.new("status"),
+    #   Querious::BinaryOp::Eq,
+    #   Querious::LiteralExpr.new(Querious::ScalarValue.utf8("active")),
+    # )
+    # batch_ids = idx.evaluate_batches([pred])
+    # row_ids = idx.evaluate_rows(0, [pred])
     # ```
     class BitmapIndex < IndexProvider
+      # Supported normalized scalar key types indexed by `BitmapIndex`.
       alias KeyValue = Int64 | Float64 | String | Bool
 
+      # Name of the indexed column.
       getter column_name : String
+      # Total number of indexed batches.
       getter batch_count : Int32
 
       # Per-batch postings: batch_id => { key => ChunkedBitmap }
@@ -693,6 +749,7 @@ module Querious
         end
       end
 
+      # Creates a `BitmapIndex` from pre-built per-batch and global inverted postings.
       def initialize(
         @column_name : String,
         @postings : Array(Hash(KeyValue, ChunkedBitmap)),
@@ -854,8 +911,11 @@ module Querious
     class IndexedTableProvider
       include Querious::TableProvider
 
+      # Arrow schema of the indexed table.
       getter schema : Arrow::Schema
+      # Underlying `Arrow::RecordBatch`es managed by this provider.
       getter batches : Array(Arrow::RecordBatch)
+      # Secondary `IndexProvider`s registered on this table.
       getter indexes : Array(IndexProvider)
 
       @total_batches_evaluated = Atomic(Int64).new(0_i64)
@@ -865,6 +925,9 @@ module Querious
       @queries_accelerated = Atomic(Int64).new(0_i64)
       @owns_batches : Bool
 
+      # Creates an `IndexedTableProvider` over `schema` and `batches` with
+      # optional pre-built `indexes`. Set `owns_batches: true` to release
+      # `batches` when `#release` is called.
       def initialize(
         @schema : Arrow::Schema,
         @batches : Array(Arrow::RecordBatch),
@@ -954,16 +1017,20 @@ module Querious
         @queries_accelerated.set(0_i64)
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Computes aggregate row count and estimated byte size across `#batches`.
       def statistics : TableStatistics?
         rows = @batches.sum(&.row_count.to_i64)
         bytes = @batches.sum { |b| ColumnarSpillCodec.estimate_batch_bytes(b) }
         TableStatistics.new(row_count: rows, total_byte_size: bytes)
       end
 
+      # Advertises `FilterPushdown::Inexact` for predicates supported by any
+      # registered index and `FilterPushdown::Unsupported` otherwise.
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
         filters.map do |f|
           if @indexes.any?(&.supports_predicate?(f))
@@ -974,6 +1041,8 @@ module Querious
         end
       end
 
+      # Evaluates registered indexes against `filters` to prune non-matching
+      # batches and rows, returning an `IndexedScanExec` for the surviving data.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -1039,6 +1108,8 @@ module Querious
         )
       end
 
+      # Releases owned `RecordBatch`es when this provider was constructed with
+      # `owns_batches: true` (for example via `.from_table` on a non-memory table).
       def release : Nil
         if @owns_batches
           @batches.each(&.release)
@@ -1071,17 +1142,26 @@ module Querious
     # Streams only index-surviving batches and applies optional row-level
     # `SelectionVector`s (from `BitmapIndex`) zero-copy.
     class IndexedScanExec < ExecutionPlan
+      # Projected output Arrow schema emitted by this scan.
       getter schema : Arrow::Schema
+      # Surviving `Arrow::RecordBatch`es selected after batch-level index pruning.
       getter batches : Array(Arrow::RecordBatch)
+      # Optional per-batch sorted physical row IDs selected by row-level indexes.
       getter row_selections : Array(Array(UInt32)?)
+      # Optional column projection indices applied to each emitted batch.
       getter projection : Array(Int32)?
+      # Optional row limit applied while streaming batches.
       getter fetch : Int64?
+      # Number of output partitions used to shard `#batches`.
       getter partitions : Int32
+      # Total batch count in the source table before pruning.
       getter total_batches : Int32
+      # Number of batches eliminated by secondary indexes for this scan.
       getter pruned_batches : Int32
 
       @full_schema : Arrow::Schema
 
+      # Creates an `IndexedScanExec` over surviving `batches` and optional per-batch `row_selections`.
       def initialize(
         full_schema : Arrow::Schema,
         @batches : Array(Arrow::RecordBatch),
@@ -1105,14 +1185,17 @@ module Querious
                       end
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns `Partitioning::Unknown` with `#partitions` partitions.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(@partitions)
       end
 
+      # Returns the post-pruning row count estimate (capped by `#fetch` if set).
       def estimated_row_count : Int64?
         total = 0_i64
         @batches.each_with_index do |b, i|
@@ -1129,6 +1212,8 @@ module Querious
         end
       end
 
+      # Returns a re-partitioned `IndexedScanExec` when multiple batches can be
+      # sharded across `target_partitions` without a `fetch` limit.
       def with_target_partitions(target_partitions : Int32) : ExecutionPlan
         if @partitions == 1 && @fetch.nil? && @batches.size > 1 && target_partitions > 1
           IndexedScanExec.new(
@@ -1142,10 +1227,13 @@ module Querious
         end
       end
 
+      # Returns an empty array because `IndexedScanExec` is a leaf scan operator.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes `partition` and streams surviving batches with optional
+      # projection, row-level `SelectionVector` filtering, and fetch limit.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if partition < 0 || partition >= @partitions
           raise ArgumentError.new("IndexedScanExec partition #{partition} out of range 0...#{@partitions}")
@@ -1168,6 +1256,7 @@ module Querious
         IndexedScanStream.new(@schema, shard_batches, shard_sels, @projection, @fetch, context)
       end
 
+      # Writes a human-readable EXPLAIN summary including batch pruning counts to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["IndexedScanExec: batches=#{@batches.size}/#{@total_batches} (pruned=#{@pruned_batches})"]
         parts << "partitions=#{@partitions}" if @partitions > 1
