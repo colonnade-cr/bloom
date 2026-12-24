@@ -42,40 +42,49 @@ module Querious
       )
       end
 
+      # Total rows observed by the build side.
       def build_rows : Int64
         @build_rows.get
       end
 
+      # Total probe rows evaluated by `BloomFilterProbeExec`.
       def rows_in : Int64
         @rows_in.get
       end
 
+      # Total probe rows surviving the dynamic filter.
       def rows_out : Int64
         @rows_out.get
       end
 
+      # Total probe rows eliminated by the dynamic filter.
       def rows_pruned : Int64
         @rows_in.get - @rows_out.get
       end
 
+      # Total probe batches evaluated.
       def batches_in : Int64
         @batches_in.get
       end
 
+      # Total probe batches pruned in full without emitting downstream.
       def batches_pruned : Int64
         @batches_pruned.get
       end
 
+      # Returns `true` once all build partitions have finished (or aborted).
       def ready? : Bool
         return true if @ready_flag.get(:acquire)
         @mutex.synchronize { @ready }
       end
 
+      # Returns `true` if build row count exceeded `max_build_rows` or aborted.
       def bypassed? : Bool
         return @bypassed if @ready_flag.get(:acquire)
         @mutex.synchronize { @bypassed }
       end
 
+      # Returns `true` if the build side produced zero non-null keys.
       def empty_build? : Bool
         return @empty_build if @ready_flag.get(:acquire)
         @mutex.synchronize { @empty_build }
@@ -747,6 +756,14 @@ module Querious
     # nodes (`JoinType::Inner`, `JoinType::LeftSemi` with bounded build side and
     # equi-join keys) and rewrites the physical plan to inject paired
     # `BloomFilterBuildExec` + `BloomFilterProbeExec` dynamic runtime filters.
+    #
+    # ```
+    # require "querious-bloom"
+    #
+    # session = Querious::Session.new
+    # rule = Querious::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 1_000_000_i64)
+    # session.physical_optimizer.add_rule(rule)
+    # ```
     class BloomPushdownRule
       include Querious::PhysicalOptimizerRule
 
@@ -755,6 +772,9 @@ module Querious
       getter default_expected_ndv : Int64
       getter states : Array(DynamicFilterState)
 
+      # Creates a join Bloom-pushdown rule with target false-positive probability
+      # `fpp`, build-side bypass ceiling `max_build_rows`, and fallback cardinality
+      # estimate `default_expected_ndv`.
       def initialize(
         @fpp : Float64 = 0.01,
         @max_build_rows : Int64 = 1_000_000_i64,
@@ -763,14 +783,18 @@ module Querious
         @states = [] of DynamicFilterState
       end
 
+      # Returns the optimizer rule identifier (`"bloom_pushdown"`).
       def name : String
         "bloom_pushdown"
       end
 
+      # Clears accumulated `DynamicFilterState` telemetry entries from prior plans.
       def clear_states : Nil
         @states.clear
       end
 
+      # Rewrites eligible `HashJoinExec` nodes in `plan` to attach dynamic Bloom
+      # build and probe operators.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end

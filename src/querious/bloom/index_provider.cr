@@ -22,6 +22,8 @@ module Querious
 
       # Optional row-level evaluation within a single `batch_id`. Returns exact
       # candidate physical row IDs, or `nil` if all rows in the batch must be scanned.
+      # Returns sorted exact matching physical row IDs within `batch_id`, or
+      # `nil` if no conjunct targets `#column_name`.
       def evaluate_rows(batch_id : Int32, predicates : Array(LogicalExpr)) : Array(UInt32)?
         nil
       end
@@ -122,6 +124,10 @@ module Querious
 
     # Per-batch Split-Block Bloom Filter secondary index for fast `=` and `IN (...)`
     # batch pruning.
+    #
+    # ```
+    # idx = Querious::Bloom::BloomIndex.build("user_id", batches, fpp: 0.01)
+    # ```
     class BloomIndex < IndexProvider
       getter column_name : String
       getter fpp : Float64
@@ -129,6 +135,7 @@ module Querious
       getter batch_count : Int32
       getter column_type : Arrow::DataType?
 
+      # Builds one `SplitBlockBloomFilter` per batch in `batches` over `column_name`.
       def self.build(
         column_name : String,
         batches : Array(Arrow::RecordBatch),
@@ -169,10 +176,12 @@ module Querious
         Hasher.hash_scalar(lit)
       end
 
+      # Returns `"bloom"`.
       def index_kind : String
         "bloom"
       end
 
+      # Returns `true` if `predicate` contains an equality or `IN` conjunct on `#column_name`.
       def supports_predicate?(predicate : LogicalExpr) : Bool
         predicate.split_conjuncts.any? do |conj|
           if cmp = extract_col_comparison(conj, @column_name)
@@ -185,6 +194,8 @@ module Querious
         end
       end
 
+      # Returns sorted candidate batch indices whose per-batch Bloom filter
+      # matches `predicates`, or `nil` if no conjunct targets `#column_name`.
       def evaluate_batches(predicates : Array(LogicalExpr)) : Array(Int32)?
         candidates : Array(Int32)? = nil
 
@@ -233,7 +244,12 @@ module Querious
 
     # Per-batch Min/Max + null_count zone map secondary index supporting
     # `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (...)`, `IS NULL`, and `IS NOT NULL`.
+    #
+    # ```
+    # idx = Querious::Bloom::ZoneMapIndex.build("timestamp", batches)
+    # ```
     class ZoneMapIndex < IndexProvider
+      # Per-batch min/max statistics and null count stored by `ZoneMapIndex`.
       struct ZoneEntry
         getter min_max : MinMaxFilter
         getter row_count : Int32
@@ -246,6 +262,7 @@ module Querious
       getter column_name : String
       getter zones : Array(ZoneEntry)
 
+      # Builds per-batch zone-map statistics for `column_name` across `batches`.
       def self.build(
         column_name : String,
         batches : Array(Arrow::RecordBatch),
@@ -264,10 +281,13 @@ module Querious
       def initialize(@column_name : String, @zones : Array(ZoneEntry))
       end
 
+      # Returns `"zone_map"`.
       def index_kind : String
         "zone_map"
       end
 
+      # Returns `true` if `predicate` contains a comparison, `IN`, or `IS [NOT] NULL`
+      # conjunct on `#column_name`.
       def supports_predicate?(predicate : LogicalExpr) : Bool
         predicate.split_conjuncts.any? do |conj|
           if cmp = extract_col_comparison(conj, @column_name)
@@ -283,6 +303,8 @@ module Querious
         end
       end
 
+      # Returns sorted candidate batch indices whose min/max/null bounds can
+      # satisfy `predicates`, or `nil` if no conjunct targets `#column_name`.
       def evaluate_batches(predicates : Array(LogicalExpr)) : Array(Int32)?
         candidates : Array(Int32)? = nil
 
@@ -576,7 +598,11 @@ module Querious
 
     # Compressed Roaring-style bitmap secondary index for low-cardinality
     # equality (`=`), `IN (...)`, and `IS NULL` queries returning BOTH exact
-    # matching batch IDs AND exact matching physical row IDs per batch!
+    # matching batch IDs AND exact matching physical row IDs per batch.
+    #
+    # ```
+    # idx = Querious::Bloom::BitmapIndex.build("status", batches)
+    # ```
     class BitmapIndex < IndexProvider
       alias KeyValue = Int64 | Float64 | String | Bool
 
@@ -590,6 +616,7 @@ module Querious
       @value_batches : Hash(KeyValue, Array(Int32))
       @null_batches : Array(Int32)
 
+      # Builds per-batch compressed bitmap postings for `column_name` across `batches`.
       def self.build(
         column_name : String,
         batches : Array(Arrow::RecordBatch),
@@ -676,14 +703,17 @@ module Querious
         @batch_count = @postings.size
       end
 
+      # Returns `"bitmap"`.
       def index_kind : String
         "bitmap"
       end
 
+      # Returns the number of distinct non-null values indexed across all batches.
       def distinct_value_count : Int32
         @value_batches.size
       end
 
+      # Returns `true` if `predicate` contains `=`, `IN (...)`, or `IS NULL` on `#column_name`.
       def supports_predicate?(predicate : LogicalExpr) : Bool
         predicate.split_conjuncts.any? do |conj|
           if cmp = extract_col_comparison(conj, @column_name)
@@ -698,6 +728,8 @@ module Querious
         end
       end
 
+      # Returns sorted exact matching batch IDs for `predicates`, or `nil` if
+      # no conjunct targets `#column_name`.
       def evaluate_batches(predicates : Array(LogicalExpr)) : Array(Int32)?
         candidates : Array(Int32)? = nil
 
@@ -739,6 +771,8 @@ module Querious
         candidates
       end
 
+      # Returns sorted exact matching physical row IDs within `batch_id`, or
+      # `nil` if no conjunct targets `#column_name`.
       def evaluate_rows(batch_id : Int32, predicates : Array(LogicalExpr)) : Array(UInt32)?
         return nil if batch_id < 0 || batch_id >= @batch_count
         b_map = @postings[batch_id]
@@ -809,6 +843,14 @@ module Querious
     # Advertises `Querious::FilterPushdown::Inexact` for predicates supported by
     # registered indexes, prunes non-matching batches & rows before scanning, and
     # exposes atomic pruning telemetry counters.
+    #
+    # ```
+    # indexed = Querious::Bloom::IndexedTableProvider.new(schema, batches)
+    # indexed.add_zone_map_index("ts")
+    # indexed.add_bloom_index("user_id", fpp: 0.01)
+    # indexed.add_bitmap_index("status")
+    # session.register_table("events", indexed)
+    # ```
     class IndexedTableProvider
       include Querious::TableProvider
 
@@ -851,49 +893,59 @@ module Querious
         end
       end
 
+      # Registers a custom `IndexProvider` on this table.
       def add_index(index : IndexProvider) : self
         @indexes << index
         self
       end
 
+      # Builds and registers a `BloomIndex` on `column_name`.
       def add_bloom_index(column_name : String, fpp : Float64 = 0.01) : BloomIndex
         idx = BloomIndex.build(column_name, @batches, fpp: fpp)
         @indexes << idx
         idx
       end
 
+      # Builds and registers a `ZoneMapIndex` on `column_name`.
       def add_zone_map_index(column_name : String) : ZoneMapIndex
         idx = ZoneMapIndex.build(column_name, @batches)
         @indexes << idx
         idx
       end
 
+      # Builds and registers a `BitmapIndex` on `column_name`.
       def add_bitmap_index(column_name : String) : BitmapIndex
         idx = BitmapIndex.build(column_name, @batches)
         @indexes << idx
         idx
       end
 
+      # Cumulative number of batches inspected across scans.
       def total_batches_evaluated : Int64
         @total_batches_evaluated.get
       end
 
+      # Cumulative number of batches skipped by registered indexes.
       def batches_pruned : Int64
         @batches_pruned.get
       end
 
+      # Cumulative number of batches scanned after index pruning.
       def batches_scanned : Int64
         @batches_scanned.get
       end
 
+      # Cumulative number of rows skipped via row-level indexes (e.g. `BitmapIndex`).
       def rows_pruned_by_row_index : Int64
         @rows_pruned_by_row_index.get
       end
 
+      # Cumulative number of scans where at least one index narrowed candidate batches.
       def queries_accelerated : Int64
         @queries_accelerated.get
       end
 
+      # Resets all atomic pruning telemetry counters to zero.
       def reset_counters : Nil
         @total_batches_evaluated.set(0_i64)
         @batches_pruned.set(0_i64)

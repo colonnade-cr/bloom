@@ -4,7 +4,20 @@ module Querious
   module Bloom
     # Typed Min/Max range filter built alongside a `SplitBlockBloomFilter` for
     # whole-batch/zone-map skipping and fast numeric/string bound rejection.
+    #
+    # Tracks `Int64`, `Float64`, or `String` bounds plus non-null and null row
+    # counts, and supports merging across build partitions via `#merge!`.
+    #
+    # ```
+    # mm = Querious::Bloom::MinMaxFilter.new
+    # mm.update(10_i64)
+    # mm.update(50_i64)
+    # mm.might_contain?(25_i64)    # => true
+    # mm.might_contain?(99_i64)    # => false
+    # mm.overlaps_i64?(40_i64, 60) # => true
+    # ```
     class MinMaxFilter
+      # Active value domain inferred from the first ingested non-null value.
       enum Kind : UInt8
         Unset
         Int64
@@ -22,14 +35,17 @@ module Querious
       getter min_str : String? = nil
       getter max_str : String? = nil
 
+      # Returns `true` if no non-null values have been observed yet.
       def empty? : Bool
         @count == 0_i64
       end
 
+      # Records a single null value observation.
       def update_null : Nil
         @null_count += 1_i64
       end
 
+      # Updates integer bounds with `v`.
       @[AlwaysInline]
       def update(v : Int64) : Nil
         @kind = Kind::Int64 if @kind.unset?
@@ -168,6 +184,8 @@ module Querious
         end
       end
 
+      # Returns `true` if `v` falls within `[min_i64, max_i64]` (or if the
+      # filter is typed for another domain).
       @[AlwaysInline]
       def might_contain?(v : Int64) : Bool
         return false if @count == 0_i64
@@ -204,6 +222,8 @@ module Querious
         true
       end
 
+      # Returns `true` if raw UTF-8 bytes `raw` fall within `[min_str, max_str]`
+      # without allocating a `String`.
       @[AlwaysInline]
       def might_contain_bytes?(raw : Bytes) : Bool
         return false if @count == 0_i64
@@ -242,6 +262,7 @@ module Querious
         true
       end
 
+      # Merges bounds and counts from `other` into `self` in place.
       def merge!(other : MinMaxFilter) : self
         @null_count += other.null_count
         return self if other.empty?

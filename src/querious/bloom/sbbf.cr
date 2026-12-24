@@ -4,6 +4,8 @@ require "arrow-parquet"
 module Arrow
   module Parquet
     module Hasher
+      # Hashes a non-null `Querious::ScalarValue` using Parquet XXH64 semantics,
+      # returning `nil` for nulls or unsupported scalar types.
       def hash_scalar(sv : Querious::ScalarValue) : UInt64?
         return nil if sv.null?
         v = sv.value
@@ -27,6 +29,8 @@ module Arrow
     end
 
     struct SplitBlockBloomFilter
+      # Inserts a `Querious::ScalarValue` into the filter. Returns `true` if the
+      # scalar was hashed and inserted, or `false` if null/unsupported.
       def insert_scalar(sv : Querious::ScalarValue) : Bool
         if h = Hasher.hash_scalar(sv)
           insert_hash(h)
@@ -36,6 +40,8 @@ module Arrow
         end
       end
 
+      # Returns `true` if `sv` might be present in the filter, or `false` if it
+      # is definitely absent (or null/unsupported).
       def might_contain_scalar?(sv : Querious::ScalarValue) : Bool
         if h = Hasher.hash_scalar(sv)
           might_contain_hash?(h)
@@ -49,7 +55,10 @@ end
 
 module Querious
   module Bloom
+    # Parquet XXH64 hasher delegated to `Arrow::Parquet::Hasher`.
     alias Hasher = Arrow::Parquet::Hasher
+    # 64-byte cache-line-aligned 256-bit Split-Block Bloom Filter delegated to
+    # `Arrow::Parquet::SplitBlockBloomFilter`.
     alias SplitBlockBloomFilter = Arrow::Parquet::SplitBlockBloomFilter
   end
 end
