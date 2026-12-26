@@ -20,4 +20,4 @@ dependencies:
     branch: main
   arrow-parquet:
     github: arrow-cr/arrow-parquet
-    branch: main
+    version: ~> 1.0.0
