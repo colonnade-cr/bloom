@@ -1,17 +1,17 @@
 require "sync"
-require "querious-common"
-require "querious-engine"
+require "colonnade-common"
+require "colonnade-engine"
 require "./sbbf"
 require "./min_max_filter"
 
-module Querious
+module Colonnade
   module Bloom
     # Thread-safe shared runtime filter state transferred from
     # `BloomFilterBuildExec` (wrapping a join's build side) to
     # `BloomFilterProbeExec` (inserted above the join's probe scan).
     #
     # ```
-    # state = Querious::Bloom::DynamicFilterState.new(
+    # state = Colonnade::Bloom::DynamicFilterState.new(
     #   expected_ndv: 10_000_i64,
     #   fpp: 0.01,
     #   max_build_rows: 1_000_000_i64,
@@ -255,8 +255,8 @@ module Querious
     # `state.max_build_rows`.
     #
     # ```
-    # state = Querious::Bloom::DynamicFilterState.new
-    # build_exec = Querious::Bloom::BloomFilterBuildExec.new(build_plan, [0], state)
+    # state = Colonnade::Bloom::DynamicFilterState.new
+    # build_exec = Colonnade::Bloom::BloomFilterBuildExec.new(build_plan, [0], state)
     # ```
     class BloomFilterBuildExec < ExecutionPlan
       # Wrapped build-side child execution plan.
@@ -446,7 +446,7 @@ module Querious
     # zero-copy `SelectionVector` attachment and whole-batch pruning.
     #
     # ```
-    # probe_exec = Querious::Bloom::BloomFilterProbeExec.new(probe_plan, [0], state)
+    # probe_exec = Colonnade::Bloom::BloomFilterProbeExec.new(probe_plan, [0], state)
     # ```
     class BloomFilterProbeExec < ExecutionPlan
       # Wrapped probe-side child execution plan.
@@ -816,14 +816,14 @@ module Querious
     # `BloomFilterBuildExec` + `BloomFilterProbeExec` dynamic runtime filters.
     #
     # ```
-    # require "querious-bloom"
+    # require "colonnade-bloom"
     #
-    # session = Querious::Session.new
-    # rule = Querious::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 1_000_000_i64)
+    # session = Colonnade::Session.new
+    # rule = Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 1_000_000_i64)
     # session.physical_optimizer.add_rule(rule)
     # ```
     class BloomPushdownRule
-      include Querious::PhysicalOptimizerRule
+      include Colonnade::PhysicalOptimizerRule
 
       # Target false-positive probability for injected Bloom filters.
       getter fpp : Float64

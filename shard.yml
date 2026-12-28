@@ -1,4 +1,4 @@
-name: querious-bloom
+name: colonnade-bloom
 version: 0.1.0
 
 authors:
@@ -6,17 +6,17 @@ authors:
 
 description: |
   Split-block Bloom filters (Parquet/DataFusion SBBF), dynamic runtime join
-  predicate pushdown, and pluggable secondary indexes for Querious.
+  predicate pushdown, and pluggable secondary indexes for Colonnade.
 
 crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  querious-common:
-    github: querious-cr/common
+  colonnade-common:
+    github: colonnade-cr/common
     branch: main
-  querious-engine:
-    github: querious-cr/engine
+  colonnade-engine:
+    github: colonnade-cr/engine
     branch: main
   arrow-parquet:
     github: arrow-cr/arrow-parquet

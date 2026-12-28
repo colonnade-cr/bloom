@@ -1,12 +1,12 @@
 require "file_utils"
 require "json"
-require "../src/querious-bloom"
+require "../src/colonnade-bloom"
 
-# Self-contained external interoperability validation for querious-bloom:
+# Self-contained external interoperability validation for colonnade-bloom:
 #   - Crystal SplitBlockBloomFilter (1000 i64 + 1000 strings) -> Rust parquet::bloom_filter::Sbbf (1000/1000 hits + FPP)
 #   - Rust parquet::bloom_filter::Sbbf (1000 i64 + 1000 strings) -> Crystal SplitBlockBloomFilter (1000/1000 hits + FPP)
 #
-# Run from shards/querious-bloom:
+# Run from shards/colonnade-bloom:
 #   crystal run -Dexecution_context interop/validate.cr
 
 INTEROP_RS_DIR      = File.expand_path("rs", __DIR__)
@@ -42,12 +42,12 @@ def ensure_rust_validator! : String
 end
 
 puts "========================================================================"
-puts "[querious-bloom] External Interop Validation (parquet::bloom_filter::Sbbf)"
+puts "[colonnade-bloom] External Interop Validation (parquet::bloom_filter::Sbbf)"
 puts "========================================================================"
 STDOUT.flush
 
 t0 = Time.instant
-work_dir = File.tempname("querious_bloom_interop")
+work_dir = File.tempname("colonnade_bloom_interop")
 Dir.mkdir_p(work_dir)
 errors = [] of String
 
@@ -59,7 +59,7 @@ begin
   Dir.mkdir_p(bloom_crystal_dir)
   Dir.mkdir_p(bloom_rust_dir)
 
-  bf = Querious::Bloom::SplitBlockBloomFilter.for_expected_ndv(2000_i64, 0.01)
+  bf = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(2000_i64, 0.01)
   1000.times do |i|
     bf.insert(i.to_i64)
     bf.insert("key_#{i}")
@@ -82,7 +82,7 @@ begin
   rust_bin_path = File.join(bloom_rust_dir, "rust_sbbf.bin")
   if File.exists?(rust_bin_path)
     rust_bytes = File.read(rust_bin_path).to_slice
-    rust_bf = Querious::Bloom::SplitBlockBloomFilter.from_bytes(rust_bytes)
+    rust_bf = Colonnade::Bloom::SplitBlockBloomFilter.from_bytes(rust_bytes)
 
     i64_hits = 0
     1000.times { |i| i64_hits += 1 if rust_bf.might_contain?(i.to_i64) }
