@@ -30,12 +30,12 @@ private def collect_str_column(batches : Array(Arrow::RecordBatch), col_idx : In
   out
 end
 
-describe Colonnade::Bloom do
-  describe Colonnade::Bloom::SplitBlockBloomFilter do
+describe QueryFlow::Bloom do
+  describe QueryFlow::Bloom::SplitBlockBloomFilter do
     it "achieves <= 2x target FPP on 50,000 keys with zero false negatives" do
       ndv = 50_000_i64
       target_fpp = 0.01
-      bf = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, target_fpp)
+      bf = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, target_fpp)
 
       # Verify 64-byte cache-line alignment
       (bf.blocks_ptr.address & 63_u64).should eq(0_u64)
@@ -61,7 +61,7 @@ describe Colonnade::Bloom do
     end
 
     it "supports all typed values with Parquet XXH64 semantics and zero false negatives" do
-      bf = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(1_000_i64, 0.01)
+      bf = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(1_000_i64, 0.01)
 
       bf.insert(42_i64)
       bf.insert(-999_i32)
@@ -90,19 +90,19 @@ describe Colonnade::Bloom do
 
     it "matches official Apache Parquet XXH64 (seed=0) and Spark/parquet-mr SBBF fixture bit-for-bit" do
       # Official XXH64("", seed=0) test vector
-      Colonnade::Bloom::Hasher.hash_string("").should eq(17241709254077376921_u64)
+      QueryFlow::Bloom::Hasher.hash_string("").should eq(17241709254077376921_u64)
 
       # Verify inline fast paths match raw little-endian byte hashing identically
       [0_u64, 1_u64, 42_u64, 0x0102030405060708_u64, UInt64::MAX].each do |v|
         buf = Bytes.new(8)
         IO::ByteFormat::LittleEndian.encode(v, buf)
-        Colonnade::Bloom::Hasher.xxh64_u64(v).should eq(Colonnade::Bloom::Hasher.xxh64_bytes(buf.to_unsafe, 8))
+        QueryFlow::Bloom::Hasher.xxh64_u64(v).should eq(QueryFlow::Bloom::Hasher.xxh64_bytes(buf.to_unsafe, 8))
       end
 
       [0_u32, 1_u32, 42_u32, 0x01020304_u32, UInt32::MAX].each do |v|
         buf = Bytes.new(4)
         IO::ByteFormat::LittleEndian.encode(v, buf)
-        Colonnade::Bloom::Hasher.xxh64_u32(v).should eq(Colonnade::Bloom::Hasher.xxh64_bytes(buf.to_unsafe, 4))
+        QueryFlow::Bloom::Hasher.xxh64_u32(v).should eq(QueryFlow::Bloom::Hasher.xxh64_bytes(buf.to_unsafe, 4))
       end
 
       # Official Parquet SBBF fixture produced by parquet-mr / Spark for "a0".."a9"
@@ -110,17 +110,17 @@ describe Colonnade::Bloom do
         200, 1, 80, 20, 64, 68, 8, 109, 6, 37, 4, 67, 144, 80, 96, 32,
         8, 132, 43, 33, 0, 5, 99, 65, 2, 0, 224, 44, 64, 78, 96, 4,
       ]
-      loaded = Colonnade::Bloom::SplitBlockBloomFilter.from_bytes(fixture)
+      loaded = QueryFlow::Bloom::SplitBlockBloomFilter.from_bytes(fixture)
       10.times { |i| loaded.might_contain?("a#{i}").should be_true }
 
-      rebuilt = Colonnade::Bloom::SplitBlockBloomFilter.new(32)
+      rebuilt = QueryFlow::Bloom::SplitBlockBloomFilter.new(32)
       10.times { |i| rebuilt.insert("a#{i}") }
       rebuilt.to_bytes.should eq(fixture)
     end
 
     it "supports bitwise OR merge! and Parquet-compatible binary serialization" do
-      bf1 = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(2_000_i64, 0.01)
-      bf2 = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(2_000_i64, 0.01)
+      bf1 = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(2_000_i64, 0.01)
+      bf2 = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(2_000_i64, 0.01)
 
       1_000.times { |i| bf1.insert("left-#{i}") }
       1_000.times { |i| bf2.insert("right-#{i}") }
@@ -132,7 +132,7 @@ describe Colonnade::Bloom do
       raw.size.should eq(bf1.num_bytes)
       (raw.size % 32).should eq(0)
 
-      restored = Colonnade::Bloom::SplitBlockBloomFilter.from_bytes(raw)
+      restored = QueryFlow::Bloom::SplitBlockBloomFilter.from_bytes(raw)
       restored.num_blocks.should eq(bf1.num_blocks)
       restored.set_bit_count.should eq(bf1.set_bit_count)
 
@@ -144,7 +144,7 @@ describe Colonnade::Bloom do
 
     it "filters Utf8ViewArray and Int64Array columns cleanly with zero MemoryPool leaks" do
       pool = make_checked_pool
-      bf = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(100_i64, 0.01)
+      bf = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(100_i64, 0.01)
       ["alpha", "beta", "long-out-of-line-string-match-key"].each { |s| bf.insert(s) }
 
       vals = [
@@ -194,8 +194,8 @@ describe Colonnade::Bloom do
       [0, 1, 2, 3, 4, 5, 7, 17, 1001].each do |n|
         # Int64 slice
         i64_vals = Array(Int64).new(n) { |i| (i.to_i64 * 987654321_i64) - 500_i64 }
-        ref_i64 = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
-        bat_i64 = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
+        ref_i64 = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_i64 = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
         i64_vals.each { |v| ref_i64.insert_i64(v) }
         bat_i64.insert_int64_slice(i64_vals)
         bat_i64.to_bytes.should eq(ref_i64.to_bytes)
@@ -203,8 +203,8 @@ describe Colonnade::Bloom do
 
         # UInt64 slice
         u64_vals = Array(UInt64).new(n) { |i| (i.to_u64 &* 0x9E3779B185EBCA87_u64) ^ 0x55AA_u64 }
-        ref_u64 = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
-        bat_u64 = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
+        ref_u64 = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_u64 = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
         u64_vals.each { |v| ref_u64.insert_u64(v) }
         bat_u64.insert_uint64_slice(u64_vals)
         bat_u64.to_bytes.should eq(ref_u64.to_bytes)
@@ -212,8 +212,8 @@ describe Colonnade::Bloom do
 
         # Int32 slice
         i32_vals = Array(Int32).new(n) { |i| (i * 12345) - 7000 }
-        ref_i32 = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
-        bat_i32 = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
+        ref_i32 = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_i32 = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
         i32_vals.each { |v| ref_i32.insert_i32(v) }
         bat_i32.insert_int32_slice(i32_vals)
         bat_i32.to_bytes.should eq(ref_i32.to_bytes)
@@ -221,17 +221,17 @@ describe Colonnade::Bloom do
 
         # UInt32 slice
         u32_vals = Array(UInt32).new(n) { |i| (i.to_u32 &* 2654435761_u32) }
-        ref_u32 = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
-        bat_u32 = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
+        ref_u32 = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_u32 = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
         u32_vals.each { |v| ref_u32.insert_u32(v) }
         bat_u32.insert_uint32_slice(u32_vals)
         bat_u32.to_bytes.should eq(ref_u32.to_bytes)
         u32_vals.each { |v| bat_u32.might_contain_u32?(v).should be_true }
 
         # Pre-computed hashes slice
-        hashes = Array(UInt64).new(n) { |i| Colonnade::Bloom::Hasher.hash_i64(i.to_i64) }
-        ref_h = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
-        bat_h = Colonnade::Bloom::SplitBlockBloomFilter.new(1024)
+        hashes = Array(UInt64).new(n) { |i| QueryFlow::Bloom::Hasher.hash_i64(i.to_i64) }
+        ref_h = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
+        bat_h = QueryFlow::Bloom::SplitBlockBloomFilter.new(1024)
         hashes.each { |h| ref_h.insert_hash(h) }
         bat_h.insert_hashes(hashes)
         bat_h.to_bytes.should eq(ref_h.to_bytes)
@@ -239,8 +239,8 @@ describe Colonnade::Bloom do
       end
 
       # Non-power-of-2 block count (96 bytes = 3 blocks) parity with Lemire formula
-      np2_ref = Colonnade::Bloom::SplitBlockBloomFilter.new(96)
-      np2_bat = Colonnade::Bloom::SplitBlockBloomFilter.new(96)
+      np2_ref = QueryFlow::Bloom::SplitBlockBloomFilter.new(96)
+      np2_bat = QueryFlow::Bloom::SplitBlockBloomFilter.new(96)
       vals_np2 = Array(Int64).new(33) { |i| i.to_i64 * 17_i64 }
       vals_np2.each { |v| np2_ref.insert(v) }
       np2_bat.insert_int64_slice(vals_np2)
@@ -259,12 +259,12 @@ describe Colonnade::Bloom do
 
       begin
         [c_i64, c_u64, c_i32, c_u32, c_f64, c_f32, c_str, c_null].each do |col|
-          bf_col = Colonnade::Bloom::SplitBlockBloomFilter.new(2048)
-          bf_ref = Colonnade::Bloom::SplitBlockBloomFilter.new(2048)
+          bf_col = QueryFlow::Bloom::SplitBlockBloomFilter.new(2048)
+          bf_ref = QueryFlow::Bloom::SplitBlockBloomFilter.new(2048)
           inserted = bf_col.insert_column(col)
           expected_non_null = 0_i64
           col.length.times do |r|
-            if h = Colonnade::Bloom::Hasher.hash_column_row(col, r)
+            if h = QueryFlow::Bloom::Hasher.hash_column_row(col, r)
               bf_ref.insert_hash(h)
               expected_non_null += 1_i64
             end
@@ -295,9 +295,9 @@ describe Colonnade::Bloom do
     end
   end
 
-  describe Colonnade::Bloom::MinMaxFilter do
+  describe QueryFlow::Bloom::MinMaxFilter do
     it "tracks numeric and string bounds, overlap, and merge" do
-      mm1 = Colonnade::Bloom::MinMaxFilter.new
+      mm1 = QueryFlow::Bloom::MinMaxFilter.new
       [10_i64, 50_i64, 25_i64].each { |v| mm1.update(v) }
       mm1.min_i64.should eq(10_i64)
       mm1.max_i64.should eq(50_i64)
@@ -307,13 +307,13 @@ describe Colonnade::Bloom do
       mm1.overlaps_i64?(60_i64, 100_i64).should be_false
       mm1.overlaps_i64?(40_i64, 100_i64).should be_true
 
-      mm2 = Colonnade::Bloom::MinMaxFilter.new
+      mm2 = QueryFlow::Bloom::MinMaxFilter.new
       [5_i64, 75_i64].each { |v| mm2.update(v) }
       mm1.merge!(mm2)
       mm1.min_i64.should eq(5_i64)
       mm1.max_i64.should eq(75_i64)
 
-      mms = Colonnade::Bloom::MinMaxFilter.new
+      mms = QueryFlow::Bloom::MinMaxFilter.new
       ["banana", "cherry", "apple"].each { |s| mms.update(s) }
       mms.might_contain?("avocado").should be_true
       mms.might_contain?("aardvark").should be_false
@@ -321,12 +321,12 @@ describe Colonnade::Bloom do
     end
   end
 
-  describe Colonnade::Bloom::BloomPushdownRule do
+  describe QueryFlow::Bloom::BloomPushdownRule do
     it "accelerates SQL INNER JOIN with high probe-row pruning and zero MemoryPool leaks" do
       pool = make_checked_pool
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-      session = Colonnade::Session.new(runtime_env: env)
-      rule = Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 100_000_i64)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+      session = QueryFlow::Session.new(runtime_env: env)
+      rule = QueryFlow::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 100_000_i64)
       session.physical_optimizer.add_rule(rule)
 
       # Fact table: 20 batches x 1,000 rows = 20,000 rows (keys 0..19_999)
@@ -392,9 +392,9 @@ describe Colonnade::Bloom do
 
     it "accelerates SQL LEFT SEMI join (IN subquery / EXISTS) with exact results" do
       pool = make_checked_pool
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-      session = Colonnade::Session.new(runtime_env: env)
-      rule = Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+      session = QueryFlow::Session.new(runtime_env: env)
+      rule = QueryFlow::Bloom::BloomPushdownRule.new(fpp: 0.01)
       session.physical_optimizer.add_rule(rule)
 
       left_schema = Arrow::Schema.new([
@@ -418,8 +418,8 @@ describe Colonnade::Bloom do
       begin
         # Build explicit LeftSemi logical plan (same as SQL IN subquery)
         lp = session.table("users")
-          .join(session.table("vips"), on: [{"k", "vip_k"}], type: Colonnade::JoinType::LeftSemi)
-          .sort([Colonnade::SortExpr.new(Colonnade.col("v"), asc: true)])
+          .join(session.table("vips"), on: [{"k", "vip_k"}], type: QueryFlow::JoinType::LeftSemi)
+          .sort([QueryFlow::SortExpr.new(QueryFlow.col("v"), asc: true)])
 
         rule.clear_states
         batches = session.collect(lp)
@@ -446,9 +446,9 @@ describe Colonnade::Bloom do
 
     it "bypasses filter cleanly when build side exceeds max_build_rows threshold" do
       pool = make_checked_pool
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-      session = Colonnade::Session.new(runtime_env: env)
-      rule = Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 100_i64)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+      session = QueryFlow::Session.new(runtime_env: env)
+      rule = QueryFlow::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 100_i64)
       session.physical_optimizer.add_rule(rule)
 
       schema = Arrow::Schema.new([
@@ -479,9 +479,9 @@ describe Colonnade::Bloom do
 
     it "prunes 100% of probe batches when build side is empty and works with multi-partition parallel execution" do
       pool = make_checked_pool
-      env = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
-      session = Colonnade::Session.new(runtime_env: env)
-      rule = Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01)
+      env = QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
+      session = QueryFlow::Session.new(runtime_env: env)
+      rule = QueryFlow::Bloom::BloomPushdownRule.new(fpp: 0.01)
       session.physical_optimizer.add_rule(rule)
 
       schema = Arrow::Schema.new([
@@ -517,11 +517,11 @@ describe Colonnade::Bloom do
     end
   end
 
-  describe Colonnade::Bloom::IndexedTableProvider do
+  describe QueryFlow::Bloom::IndexedTableProvider do
     it "prunes batches with BloomIndex, ZoneMapIndex, and exact rows with BitmapIndex" do
       pool = make_checked_pool
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-      session = Colonnade::Session.new(runtime_env: env)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+      session = QueryFlow::Session.new(runtime_env: env)
 
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -559,7 +559,7 @@ describe Colonnade::Bloom do
         )
       end
 
-      provider = Colonnade::Bloom::IndexedTableProvider.new(schema, batches, owns_batches: true)
+      provider = QueryFlow::Bloom::IndexedTableProvider.new(schema, batches, owns_batches: true)
       provider.add_zone_map_index("id")
       provider.add_zone_map_index("ts")
       provider.add_bloom_index("trace_id", fpp: 0.005)
@@ -636,7 +636,7 @@ describe Colonnade::Bloom do
     end
 
     it "handles dense ChunkedBitmap promotion (> 4096 rows per value)" do
-      bm = Colonnade::Bloom::ChunkedBitmap.new
+      bm = QueryFlow::Bloom::ChunkedBitmap.new
       5_000_u32.times { |i| bm.add(i * 2_u32) }
       bm.cardinality.should eq(5_000)
       ids = bm.to_row_ids
@@ -647,8 +647,8 @@ describe Colonnade::Bloom do
 
     it "supports IN (...) lists, IS NOT NULL, Boolean false BitmapIndex, and IndexedTableProvider.from_table" do
       pool = make_checked_pool
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-      session = Colonnade::Session.new(runtime_env: env)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+      session = QueryFlow::Session.new(runtime_env: env)
 
       schema = Arrow::Schema.new([
         Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
@@ -673,8 +673,8 @@ describe Colonnade::Bloom do
         )
       end
 
-      mem_tbl = Colonnade::MemoryTable.new(schema, batches)
-      indexed = Colonnade::Bloom::IndexedTableProvider.from_table(mem_tbl)
+      mem_tbl = QueryFlow::MemoryTable.new(schema, batches)
+      indexed = QueryFlow::Bloom::IndexedTableProvider.from_table(mem_tbl)
       indexed.add_bloom_index("k", fpp: 0.005)
       indexed.add_bitmap_index("flag")
       indexed.add_zone_map_index("note")
@@ -723,9 +723,9 @@ describe Colonnade::Bloom do
   describe "composite keys and probe filter pushdown" do
     it "pushes BloomFilterProbeExec below FilterExec and handles composite multi-key INNER JOIN" do
       pool = make_checked_pool
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-      session = Colonnade::Session.new(runtime_env: env)
-      rule = Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+      session = QueryFlow::Session.new(runtime_env: env)
+      rule = QueryFlow::Bloom::BloomPushdownRule.new(fpp: 0.01)
       session.physical_optimizer.add_rule(rule)
 
       schema = Arrow::Schema.new([
@@ -779,9 +779,9 @@ describe Colonnade::Bloom do
 
     it "handles Int32 join pushdown (4-byte XXH64) and >4096-match dense Int64 spill with zero leaks" do
       pool = make_checked_pool
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-      session = Colonnade::Session.new(runtime_env: env)
-      rule = Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+      session = QueryFlow::Session.new(runtime_env: env)
+      rule = QueryFlow::Bloom::BloomPushdownRule.new(fpp: 0.01)
       session.physical_optimizer.add_rule(rule)
 
       # 1. Int32 join pushdown

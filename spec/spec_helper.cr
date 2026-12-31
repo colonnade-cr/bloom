@@ -1,2 +1,2 @@
 require "spec"
-require "../src/colonnade-bloom"
+require "../src/queryflow-bloom"

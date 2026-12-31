@@ -1,6 +1,6 @@
-require "colonnade-common"
+require "queryflow-common"
 
-module Colonnade
+module QueryFlow
   module Bloom
     # Typed Min/Max range filter built alongside a `SplitBlockBloomFilter` for
     # whole-batch/zone-map skipping and fast numeric/string bound rejection.
@@ -9,7 +9,7 @@ module Colonnade
     # counts, and supports merging across build partitions via `#merge!`.
     #
     # ```
-    # mm = Colonnade::Bloom::MinMaxFilter.new
+    # mm = QueryFlow::Bloom::MinMaxFilter.new
     # mm.update(10_i64)
     # mm.update(50_i64)
     # mm.might_contain?(25_i64)    # => true

@@ -1,17 +1,17 @@
 require "sync"
-require "colonnade-common"
-require "colonnade-engine"
+require "queryflow-common"
+require "queryflow-engine"
 require "./sbbf"
 require "./min_max_filter"
 
-module Colonnade
+module QueryFlow
   module Bloom
     # Thread-safe shared runtime filter state transferred from
     # `BloomFilterBuildExec` (wrapping a join's build side) to
     # `BloomFilterProbeExec` (inserted above the join's probe scan).
     #
     # ```
-    # state = Colonnade::Bloom::DynamicFilterState.new(
+    # state = QueryFlow::Bloom::DynamicFilterState.new(
     #   expected_ndv: 10_000_i64,
     #   fpp: 0.01,
     #   max_build_rows: 1_000_000_i64,
@@ -255,8 +255,8 @@ module Colonnade
     # `state.max_build_rows`.
     #
     # ```
-    # state = Colonnade::Bloom::DynamicFilterState.new
-    # build_exec = Colonnade::Bloom::BloomFilterBuildExec.new(build_plan, [0], state)
+    # state = QueryFlow::Bloom::DynamicFilterState.new
+    # build_exec = QueryFlow::Bloom::BloomFilterBuildExec.new(build_plan, [0], state)
     # ```
     class BloomFilterBuildExec < ExecutionPlan
       # Wrapped build-side child execution plan.
@@ -446,7 +446,7 @@ module Colonnade
     # zero-copy `SelectionVector` attachment and whole-batch pruning.
     #
     # ```
-    # probe_exec = Colonnade::Bloom::BloomFilterProbeExec.new(probe_plan, [0], state)
+    # probe_exec = QueryFlow::Bloom::BloomFilterProbeExec.new(probe_plan, [0], state)
     # ```
     class BloomFilterProbeExec < ExecutionPlan
       # Wrapped probe-side child execution plan.
@@ -816,14 +816,14 @@ module Colonnade
     # `BloomFilterBuildExec` + `BloomFilterProbeExec` dynamic runtime filters.
     #
     # ```
-    # require "colonnade-bloom"
+    # require "queryflow-bloom"
     #
-    # session = Colonnade::Session.new
-    # rule = Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 1_000_000_i64)
+    # session = QueryFlow::Session.new
+    # rule = QueryFlow::Bloom::BloomPushdownRule.new(fpp: 0.01, max_build_rows: 1_000_000_i64)
     # session.physical_optimizer.add_rule(rule)
     # ```
     class BloomPushdownRule
-      include Colonnade::PhysicalOptimizerRule
+      include QueryFlow::PhysicalOptimizerRule
 
       # Target false-positive probability for injected Bloom filters.
       getter fpp : Float64
