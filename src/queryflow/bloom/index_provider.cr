@@ -936,6 +936,23 @@ module QueryFlow
       )
       end
 
+      # Opens a scoped `IndexedTableProvider`, yields it to the block, and deterministically
+      # releases it (and its batches when `owns_batches: true`) when the block exits.
+      def self.open(
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
+        indexes : Array(IndexProvider) = [] of IndexProvider,
+        owns_batches : Bool = true,
+        & : IndexedTableProvider -> U
+      ) : U forall U
+        provider = new(schema, batches, indexes, owns_batches: owns_batches)
+        begin
+          yield provider
+        ensure
+          provider.release
+        end
+      end
+
       # Wraps any `TableProvider` (borrowing batches directly from `MemoryTable`
       # or materializing bounded providers once into indexed batches).
       def self.from_table(
