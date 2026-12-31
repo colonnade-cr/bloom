@@ -1,5 +1,5 @@
 require "json"
-require "../src/colonnade-bloom"
+require "../src/queryflow-bloom"
 
 private struct BenchResult
   include JSON::Serializable
@@ -100,7 +100,7 @@ sink = 0_i64
 pool = Arrow::MemoryPool.new
 
 # 1. SBBF insert + probe (100k Int64 keys)
-bf_i64 = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(100_000_i64, 0.01)
+bf_i64 = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(100_000_i64, 0.01)
 100_000_i64.times { |i| bf_i64.insert(i) }
 
 results << run_bench("sbbf_probe_i64_100k", 100_000_i64, "probes/s", warmup: 2, iterations: 10) do
@@ -112,7 +112,7 @@ results << run_bench("sbbf_probe_i64_100k", 100_000_i64, "probes/s", warmup: 2, 
 end
 
 # 2. Vectorized SBBF filter_column on 65,536 Utf8View strings
-str_bf = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(1_000_i64, 0.01)
+str_bf = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(1_000_i64, 0.01)
 500.times { |i| str_bf.insert("trace-id-abcdef-#{i}") }
 str_col = Arrow::Utf8ViewArray.from_values(
   Array(String).new(65_536) { |i| "trace-id-abcdef-#{i}" },
@@ -127,9 +127,9 @@ end
 str_col.release
 
 # 3. End-to-end BloomPushdownRule selective SQL INNER JOIN (100k fact x 100 dim)
-env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-session = Colonnade::Session.new(runtime_env: env)
-session.physical_optimizer.add_rule(Colonnade::Bloom::BloomPushdownRule.new(fpp: 0.01))
+env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+session = QueryFlow::Session.new(runtime_env: env)
+session.physical_optimizer.add_rule(QueryFlow::Bloom::BloomPushdownRule.new(fpp: 0.01))
 
 fact_schema = Arrow::Schema.new([
   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -160,4 +160,4 @@ fact_tbl.release
 dim_tbl.release
 
 raise "unreachable" if sink == -1_i64
-print_report(BenchReport.new("colonnade-bloom", results), json_mode)
+print_report(BenchReport.new("queryflow-bloom", results), json_mode)

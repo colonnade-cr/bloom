@@ -1,10 +1,10 @@
 require "set"
-require "colonnade-common"
-require "colonnade-engine"
+require "queryflow-common"
+require "queryflow-engine"
 require "./sbbf"
 require "./min_max_filter"
 
-module Colonnade
+module QueryFlow
   module Bloom
     # Abstract pluggable secondary index contract for accelerating filtered scans.
     #
@@ -128,12 +128,12 @@ module Colonnade
     # batch pruning.
     #
     # ```
-    # idx = Colonnade::Bloom::BloomIndex.build("user_id", batches, fpp: 0.01)
+    # idx = QueryFlow::Bloom::BloomIndex.build("user_id", batches, fpp: 0.01)
     # candidate_batches = idx.evaluate_batches([
-    #   Colonnade::BinaryExpr.new(
-    #     Colonnade::ColumnExpr.new("user_id"),
-    #     Colonnade::BinaryOp::Eq,
-    #     Colonnade::LiteralExpr.new(Colonnade::ScalarValue.int64(42_i64)),
+    #   QueryFlow::BinaryExpr.new(
+    #     QueryFlow::ColumnExpr.new("user_id"),
+    #     QueryFlow::BinaryOp::Eq,
+    #     QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.int64(42_i64)),
     #   ),
     # ])
     # ```
@@ -261,12 +261,12 @@ module Colonnade
     # `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (...)`, `IS NULL`, and `IS NOT NULL`.
     #
     # ```
-    # idx = Colonnade::Bloom::ZoneMapIndex.build("timestamp", batches)
+    # idx = QueryFlow::Bloom::ZoneMapIndex.build("timestamp", batches)
     # candidate_batches = idx.evaluate_batches([
-    #   Colonnade::BinaryExpr.new(
-    #     Colonnade::ColumnExpr.new("timestamp"),
-    #     Colonnade::BinaryOp::Gte,
-    #     Colonnade::LiteralExpr.new(Colonnade::ScalarValue.int64(1_000_i64)),
+    #   QueryFlow::BinaryExpr.new(
+    #     QueryFlow::ColumnExpr.new("timestamp"),
+    #     QueryFlow::BinaryOp::Gte,
+    #     QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.int64(1_000_i64)),
     #   ),
     # ])
     # ```
@@ -459,7 +459,7 @@ module Colonnade
     # 1024 x UInt64 (8 KiB) bitset containers once cardinality exceeds 4096.
     #
     # ```
-    # bm = Colonnade::Bloom::ChunkedBitmap.new
+    # bm = QueryFlow::Bloom::ChunkedBitmap.new
     # bm.add(10_u32)
     # bm.add(42_u32)
     # bm.cardinality # => 2
@@ -647,11 +647,11 @@ module Colonnade
     # matching batch IDs AND exact matching physical row IDs per batch.
     #
     # ```
-    # idx = Colonnade::Bloom::BitmapIndex.build("status", batches)
-    # pred = Colonnade::BinaryExpr.new(
-    #   Colonnade::ColumnExpr.new("status"),
-    #   Colonnade::BinaryOp::Eq,
-    #   Colonnade::LiteralExpr.new(Colonnade::ScalarValue.utf8("active")),
+    # idx = QueryFlow::Bloom::BitmapIndex.build("status", batches)
+    # pred = QueryFlow::BinaryExpr.new(
+    #   QueryFlow::ColumnExpr.new("status"),
+    #   QueryFlow::BinaryOp::Eq,
+    #   QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.utf8("active")),
     # )
     # batch_ids = idx.evaluate_batches([pred])
     # row_ids = idx.evaluate_rows(0, [pred])
@@ -897,19 +897,19 @@ module Colonnade
     # `TableProvider` wrapping an array of `RecordBatch`es (or another
     # `TableProvider`) with one or more pluggable `IndexProvider`s.
     #
-    # Advertises `Colonnade::FilterPushdown::Inexact` for predicates supported by
+    # Advertises `QueryFlow::FilterPushdown::Inexact` for predicates supported by
     # registered indexes, prunes non-matching batches & rows before scanning, and
     # exposes atomic pruning telemetry counters.
     #
     # ```
-    # indexed = Colonnade::Bloom::IndexedTableProvider.new(schema, batches)
+    # indexed = QueryFlow::Bloom::IndexedTableProvider.new(schema, batches)
     # indexed.add_zone_map_index("ts")
     # indexed.add_bloom_index("user_id", fpp: 0.01)
     # indexed.add_bitmap_index("status")
     # session.register_table("events", indexed)
     # ```
     class IndexedTableProvider
-      include Colonnade::TableProvider
+      include QueryFlow::TableProvider
 
       # Arrow schema of the indexed table.
       getter schema : Arrow::Schema
