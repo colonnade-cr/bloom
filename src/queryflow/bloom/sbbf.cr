@@ -3,6 +3,7 @@ require "arrow-parquet"
 
 module Arrow
   module Parquet
+    # QueryFlow `ScalarValue` hashing extensions on `Arrow::Parquet::Hasher`.
     module Hasher
       # Hashes a non-null `QueryFlow::ScalarValue` using Parquet XXH64 semantics,
       # returning `nil` for nulls or unsupported scalar types.
@@ -28,6 +29,7 @@ module Arrow
       end
     end
 
+    # QueryFlow `ScalarValue` insertion and probe extensions on `Arrow::Parquet::SplitBlockBloomFilter`.
     struct SplitBlockBloomFilter
       # Inserts a `QueryFlow::ScalarValue` into the filter. Returns `true` if the
       # scalar was hashed and inserted, or `false` if null/unsupported.

@@ -336,6 +336,8 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Passthrough `RecordBatchStream` that populates a partition-local SBBF and
+      # optional `MinMaxFilter` as build batches flow through, merging into `#state` at EOS.
       private class BuildStream < RecordBatchStream
         @inner : RecordBatchStream
         @key_indices : Array(Int32)
@@ -348,6 +350,7 @@ module QueryFlow
         @bypassed : Bool = false
         @finished = Atomic(Bool).new(false)
 
+        # Wraps `inner` to hash columns at `key_indices` into partition-local filters sized for `est_ndv`.
         def initialize(
           @inner : RecordBatchStream,
           @key_indices : Array(Int32),
@@ -359,10 +362,13 @@ module QueryFlow
           @mm = @single_key_idx >= 0 ? MinMaxFilter.new : nil
         end
 
+        # Returns the schema of the wrapped upstream stream.
         def schema : Arrow::Schema
           @inner.schema
         end
 
+        # Reads the next message from `@inner`, updating local filters on record batches
+        # and finalizing or aborting `@state` on stream completion or error.
         def next_message : StreamMessage
           msg = @inner.next_message
           case msg
@@ -423,16 +429,19 @@ module QueryFlow
           mm.try(&.update_range_i64(lo, hi, len.to_i64))
         end
 
+        # Aborts the build state if not yet completed and closes the wrapped stream.
         def close : Nil
           abort_once!
           @inner.close
         end
 
+        # Atomically publishes partition-local filters to `@state` at most once.
         private def complete_once! : Nil
           return if @finished.swap(true)
           @state.finish_build_partition!(@bf, @mm, @rows, @non_null_rows, @bypassed)
         end
 
+        # Atomically aborts `@state` in bypass mode at most once.
         private def abort_once! : Nil
           return if @finished.swap(true)
           @state.abort_build!
@@ -517,7 +526,10 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Probe-side `RecordBatchStream` that waits for `DynamicFilterState` completion
+      # and prunes non-matching probe rows/batches via `MinMaxFilter` + `SplitBlockBloomFilter`.
       private class ProbeStream < RecordBatchStream
+        # Stack staging buffer capacity for zero-allocation selective `Int64` probing.
         STACK_CAP = 4096
 
         @inner : RecordBatchStream
@@ -532,6 +544,7 @@ module QueryFlow
         @mm : MinMaxFilter? = nil
         @closed = Atomic(Bool).new(false)
 
+        # Wraps `inner` to filter probe rows on `key_indices` using `state`.
         def initialize(
           @inner : RecordBatchStream,
           @key_indices : Array(Int32),
@@ -541,10 +554,13 @@ module QueryFlow
           @single_key_idx = @key_indices.size == 1 ? @key_indices[0] : -1
         end
 
+        # Returns the schema of the wrapped upstream stream.
         def schema : Arrow::Schema
           @inner.schema
         end
 
+        # Waits once for build completion, then yields surviving filtered probe batches
+        # with zero-copy `SelectionVector` attachment or skips fully pruned batches.
         def next_message : StreamMessage
           return EndOfStream.new if @closed.get
           @context.check_cancelled!
@@ -619,11 +635,14 @@ module QueryFlow
           end
         end
 
+        # Marks this stream closed and closes the wrapped upstream stream.
         def close : Nil
           return if @closed.swap(true)
           @inner.close
         end
 
+        # Evaluates `bf` (and optional `mm`) against `batch` join key columns,
+        # returning `{matched_count, optional_selection_vector}`.
         private def probe_batch_selection(
           batch : Arrow::RecordBatch,
           bf : SplitBlockBloomFilter,
@@ -798,6 +817,7 @@ module QueryFlow
           end
         end
 
+        # Iterates over physical row indices in `0...length`, respecting `selection` when present.
         @[AlwaysInline]
         private def each_row(length : Int32, selection : Arrow::SelectionVector?, &)
           if sel = selection
@@ -861,6 +881,7 @@ module QueryFlow
         rewrite(plan)
       end
 
+      # Recursively walks `node` bottom-up, injecting dynamic Bloom filters around eligible `HashJoinExec` nodes.
       private def rewrite(node : ExecutionPlan) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -883,6 +904,8 @@ module QueryFlow
         current
       end
 
+      # Returns `true` if `join` is a bounded inner/left-semi equi-join with SBBF-supported key types
+      # and has not already been wrapped with dynamic Bloom operators.
       private def eligible_join?(join : Physical::HashJoinExec) : Bool
         return false unless join.join_type.inner? || join.join_type.left_semi?
         return false if join.left_key_indices.empty?
@@ -908,6 +931,8 @@ module QueryFlow
         true
       end
 
+      # Wraps `join`'s build child with `BloomFilterBuildExec` and pushes a paired
+      # `BloomFilterProbeExec` down into `join`'s probe child.
       private def inject_bloom_filter(join : Physical::HashJoinExec) : ExecutionPlan
         build_plan = join.build_left? ? join.left : join.right
         probe_plan = join.build_left? ? join.right : join.left

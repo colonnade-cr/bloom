@@ -71,6 +71,7 @@ module QueryFlow
         expr.negated?
       end
 
+      # Unwraps column references through optional `CastExpr` wrappers, returning the column name or `nil`.
       protected def unwrap_col(expr : LogicalExpr) : String?
         case expr
         when ColumnExpr then expr.name
@@ -79,6 +80,7 @@ module QueryFlow
         end
       end
 
+      # Unwraps literal expressions through optional `CastExpr` wrappers, applying non-strict casts when present.
       protected def unwrap_lit(expr : LogicalExpr) : ScalarValue?
         case expr
         when LiteralExpr then expr.value
@@ -93,6 +95,7 @@ module QueryFlow
         end
       end
 
+      # Flips the direction of an ordering comparison operator (used when rewriting `literal <op> col` to `col <op'> literal`).
       private def flip_op(op : BinaryOp) : BinaryOp
         case op
         when .lt?  then BinaryOp::Gt
@@ -103,6 +106,7 @@ module QueryFlow
         end
       end
 
+      # Computes the sorted intersection of two ascending `Array(Int32)` batch-ID lists.
       protected def intersect_sorted(a : Array(Int32), b : Array(Int32)) : Array(Int32)
         out = [] of Int32
         i = 0
@@ -179,6 +183,7 @@ module QueryFlow
         @batch_count = @filters.size
       end
 
+      # Coerces `lit` to `#column_type` when needed and hashes it with Parquet XXH64 semantics.
       private def hash_literal(lit : ScalarValue) : UInt64?
         return nil if lit.null?
         if ct = @column_type
@@ -381,6 +386,7 @@ module QueryFlow
         candidates
       end
 
+      # Returns `true` if the min/max bounds of `z` can satisfy `col <op> lit`.
       private def zone_matches_comparison?(z : ZoneEntry, op : BinaryOp, lit : ScalarValue) : Bool
         mm = z.min_max
         return false if mm.empty?
@@ -428,6 +434,7 @@ module QueryFlow
         end
       end
 
+      # Converts an integer `ScalarValue` to `Int64`, or returns `nil` for non-integer values.
       private def scalar_to_i64?(sv : ScalarValue) : Int64?
         case v = sv.value
         when Int64  then v
@@ -441,6 +448,7 @@ module QueryFlow
         end
       end
 
+      # Converts a numeric `ScalarValue` to `Float64`, or returns `nil` for non-numeric values.
       private def scalar_to_f64?(sv : ScalarValue) : Float64?
         case v = sv.value
         when Float64 then v
@@ -471,19 +479,28 @@ module QueryFlow
       # Number of `UInt64` words in a dense 65,536-bit chunk container (`1024 * 64`).
       BITSET_WORDS = 1024 # 65536 bits = 1024 x UInt64
 
+      # Internal 16-bit chunk container abstraction backing `ChunkedBitmap`.
       private abstract class Container
+        # Inserts a 16-bit low offset, returning either `self` or a promoted container.
         abstract def add(low : UInt16) : Container
+        # Returns the number of distinct 16-bit values stored in this container.
         abstract def cardinality : Int32
+        # Yields each stored 16-bit value in ascending order.
         abstract def each_low(&block : UInt16 ->) : Nil
+        # Returns a deep copy of this container.
         abstract def dup_container : Container
       end
 
+      # Sparse sorted array container storing up to `DENSE_THRESHOLD` 16-bit offsets.
       private class ArrayContainer < Container
+        # Sorted 16-bit low offsets stored in this sparse chunk.
         getter values : Array(UInt16)
 
+        # Creates an `ArrayContainer` initialized with sorted `values`.
         def initialize(@values : Array(UInt16) = [] of UInt16)
         end
 
+        # Inserts `low` in sorted order, promoting to `BitsetContainer` if cardinality exceeds `DENSE_THRESHOLD`.
         def add(low : UInt16) : Container
           if @values.empty? || low > @values.last
             @values << low
@@ -504,30 +521,39 @@ module QueryFlow
           self
         end
 
+        # Returns the number of stored offsets.
         def cardinality : Int32
           @values.size
         end
 
+        # Yields each stored 16-bit offset in ascending order.
         def each_low(&block : UInt16 ->) : Nil
           @values.each { |v| yield v }
         end
 
+        # Returns a shallow-copied `ArrayContainer` with a duplicated values array.
         def dup_container : Container
           ArrayContainer.new(@values.dup)
         end
       end
 
+      # Dense 65,536-bit (8 KiB) bitset container used once a chunk exceeds `DENSE_THRESHOLD`.
       private class BitsetContainer < Container
+        # Underlying 1024-word (`UInt64`) bitset storage.
         getter words : Slice(UInt64)
+        # Cached popcount of set bits in `#words`.
         getter count : Int32 = 0
 
+        # Allocates an empty zero-initialized 65,536-bit container.
         def initialize
           @words = Slice(UInt64).new(BITSET_WORDS, 0_u64)
         end
 
+        # Creates a `BitsetContainer` from pre-populated `words` and known bit `count`.
         def initialize(@words : Slice(UInt64), @count : Int32)
         end
 
+        # Sets the bit for 16-bit offset `low`, incrementing `#count` if previously unset.
         @[AlwaysInline]
         def set_bit(low : UInt16) : Nil
           w = (low >> 6).to_i32
@@ -538,15 +564,18 @@ module QueryFlow
           end
         end
 
+        # Sets the bit for `low` and returns `self`.
         def add(low : UInt16) : Container
           set_bit(low)
           self
         end
 
+        # Returns the number of set bits in this container.
         def cardinality : Int32
           @count
         end
 
+        # Yields every set 16-bit offset in ascending order using trailing-zero bit scanning.
         def each_low(&block : UInt16 ->) : Nil
           BITSET_WORDS.times do |w|
             word = @words[w]
@@ -560,6 +589,7 @@ module QueryFlow
           end
         end
 
+        # Returns a copy of this `BitsetContainer` with duplicated word storage.
         def dup_container : Container
           BitsetContainer.new(@words.dup, @count)
         end
@@ -714,6 +744,7 @@ module QueryFlow
         new(column_name, postings, null_postings, value_batches, null_batches)
       end
 
+      # Inserts row `r` of `col` into either `b_nulls` (if null) or the value's posting bitmap in `b_map`.
       private def self.ingest_cell(
         col : Arrow::ColumnArray,
         r : Int32,
@@ -731,6 +762,7 @@ module QueryFlow
         bm.add(r.to_u32)
       end
 
+      # Extracts a normalized `KeyValue` from row `r` of `col`, or returns `nil` for unsupported column types.
       private def self.extract_key(col : Arrow::ColumnArray, r : Int32) : KeyValue?
         case col
         when Arrow::Int64Array      then col.raw_value(r)
@@ -875,6 +907,7 @@ module QueryFlow
         rows
       end
 
+      # Normalizes a non-null `ScalarValue` to a `KeyValue`, or returns `nil` if null or unsupported.
       private def scalar_to_key(sv : ScalarValue) : KeyValue?
         return nil if sv.null?
         case v = sv.value
@@ -1134,6 +1167,7 @@ module QueryFlow
         end
       end
 
+      # Computes the sorted intersection of two ascending `Array(Int32)` batch-ID lists.
       private def intersect_sorted_i32(a : Array(Int32), b : Array(Int32)) : Array(Int32)
         out = [] of Int32
         i = 0
@@ -1286,7 +1320,10 @@ module QueryFlow
         write_line(io, indent, parts.join(", "))
       end
 
+      # Internal `RecordBatchStream` streaming index-surviving batches with optional projection,
+      # row-level `SelectionVector` attachment, and fetch limit.
       private class IndexedScanStream < RecordBatchStream
+        # Projected output schema of the stream.
         getter schema : Arrow::Schema
 
         @batches : Array(Arrow::RecordBatch)
@@ -1297,6 +1334,7 @@ module QueryFlow
         @idx : Int32 = 0
         @state : Int32 = 0 # 0=batches, 1=watermark, 2=eos
 
+        # Creates a scan stream over `batches` and parallel `row_selections`.
         def initialize(
           @schema : Arrow::Schema,
           @batches : Array(Arrow::RecordBatch),
@@ -1307,6 +1345,7 @@ module QueryFlow
         )
         end
 
+        # Emits the next surviving `Arrow::RecordBatch`, `Watermark::MAX`, or `EndOfStream`.
         def next_message : StreamMessage
           @context.check_cancelled!
 
@@ -1370,6 +1409,7 @@ module QueryFlow
           end
         end
 
+        # Marks the stream closed so subsequent calls return `EndOfStream`.
         def close : Nil
           @state = 2
         end

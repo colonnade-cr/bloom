@@ -19,9 +19,13 @@ module QueryFlow
     class MinMaxFilter
       # Active value domain inferred from the first ingested non-null value.
       enum Kind : UInt8
+        # No non-null values have been observed yet.
         Unset
+        # Signed 64-bit integer domain (covers `Int8`..`Int64`).
         Int64
+        # 64-bit IEEE-754 floating-point domain (covers `Float32` and `Float64`).
         Float64
+        # Lexicographical UTF-8 string domain.
         String
       end
 
@@ -314,6 +318,7 @@ module QueryFlow
         self
       end
 
+      # Lexicographically compares two raw byte slices using `memcmp`.
       @[AlwaysInline]
       private def compare_bytes(a : Bytes, b : Bytes) : Int32
         min_len = Math.min(a.size, b.size)
@@ -324,6 +329,7 @@ module QueryFlow
         a.size <=> b.size
       end
 
+      # Iterates over physical row indices in `0...length`, respecting `selection` when present.
       @[AlwaysInline]
       private def each_row(length : Int32, selection : Arrow::SelectionVector?, &)
         if sel = selection
